@@ -6,8 +6,33 @@ class WorkOrderStageTracker {
 
     public static function ensureSchema($pdo) {
         if (self::$schemaChecked) return;
+        if ($pdo instanceof PDO && $pdo->inTransaction()) return;
         self::$schemaChecked = true;
         try {
+            // 1. Ensure work_order_components exists and has all required columns
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS work_order_components (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    work_order_id INT NOT NULL,
+                    product_id INT NOT NULL,
+                    item_type ENUM('finished_good', 'sub_product') NOT NULL DEFAULT 'finished_good',
+                    role_notes VARCHAR(255) NULL,
+                    target_quantity INT NOT NULL,
+                    passed_quantity INT NOT NULL DEFAULT 0,
+                    rejected_quantity INT NOT NULL DEFAULT 0,
+                    current_level INT NOT NULL DEFAULT 1,
+                    status ENUM('in_progress', 'rework', 'completed') NOT NULL DEFAULT 'in_progress',
+                    last_defect_reason VARCHAR(255) NULL,
+                    last_remarks VARCHAR(255) NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY uniq_wo_comp (work_order_id, product_id, item_type),
+                    KEY product_id (product_id),
+                    CONSTRAINT work_order_components_ibfk_1 FOREIGN KEY (work_order_id) REFERENCES work_orders(id) ON DELETE CASCADE,
+                    CONSTRAINT work_order_components_ibfk_2 FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+
+            // 2. Ensure work_order_component_stages exists
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS work_order_component_stages (
                     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -28,8 +53,70 @@ class WorkOrderStageTracker {
                     CONSTRAINT fk_wocs_comp FOREIGN KEY (component_id) REFERENCES work_order_components(id) ON DELETE CASCADE
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             ");
+
+            // 3. Ensure quality_inspection_items exists and has per-item QC columns
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS quality_inspection_items (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    inspection_id INT NOT NULL,
+                    product_id INT NOT NULL,
+                    item_type ENUM('finished_good', 'sub_product') DEFAULT 'finished_good',
+                    target_quantity INT NOT NULL,
+                    passed_qty INT NOT NULL,
+                    rejected_qty INT NOT NULL DEFAULT 0,
+                    qc_status ENUM('passed', 'failed', 'rework') DEFAULT 'passed',
+                    defect_reason VARCHAR(255) NULL,
+                    remarks VARCHAR(255) NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    KEY inspection_id (inspection_id),
+                    KEY product_id (product_id),
+                    CONSTRAINT quality_inspection_items_ibfk_1 FOREIGN KEY (inspection_id) REFERENCES quality_inspections(id) ON DELETE CASCADE,
+                    CONSTRAINT quality_inspection_items_ibfk_2 FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            ");
+
+            // 4. Patch missing columns on existing tables (for older production DBs)
+            $ensureCols = [
+                'work_orders' => [
+                    'completed_quantity' => "ALTER TABLE work_orders ADD COLUMN completed_quantity INT NOT NULL DEFAULT 0",
+                    'rejected_quantity' => "ALTER TABLE work_orders ADD COLUMN rejected_quantity INT NOT NULL DEFAULT 0",
+                    'current_level' => "ALTER TABLE work_orders ADD COLUMN current_level INT NOT NULL DEFAULT 1",
+                    'completion_date' => "ALTER TABLE work_orders ADD COLUMN completion_date DATE NULL"
+                ],
+                'work_order_components' => [
+                    'item_type' => "ALTER TABLE work_order_components ADD COLUMN item_type ENUM('finished_good', 'sub_product') NOT NULL DEFAULT 'finished_good'",
+                    'last_defect_reason' => "ALTER TABLE work_order_components ADD COLUMN last_defect_reason VARCHAR(255) NULL",
+                    'last_remarks' => "ALTER TABLE work_order_components ADD COLUMN last_remarks VARCHAR(255) NULL"
+                ],
+                'quality_inspections' => [
+                    'level_number' => "ALTER TABLE quality_inspections ADD COLUMN level_number INT NOT NULL DEFAULT 1",
+                    'inspector_id' => "ALTER TABLE quality_inspections ADD COLUMN inspector_id INT NULL",
+                    'total_inspected' => "ALTER TABLE quality_inspections ADD COLUMN total_inspected INT NOT NULL DEFAULT 0",
+                    'passed_qty' => "ALTER TABLE quality_inspections ADD COLUMN passed_qty INT NOT NULL DEFAULT 0",
+                    'rejected_qty' => "ALTER TABLE quality_inspections ADD COLUMN rejected_qty INT NOT NULL DEFAULT 0",
+                    'defect_reason' => "ALTER TABLE quality_inspections ADD COLUMN defect_reason VARCHAR(255) NULL"
+                ],
+                'quality_inspection_items' => [
+                    'item_type' => "ALTER TABLE quality_inspection_items ADD COLUMN item_type ENUM('finished_good', 'sub_product') DEFAULT 'finished_good'",
+                    'target_quantity' => "ALTER TABLE quality_inspection_items ADD COLUMN target_quantity INT NOT NULL DEFAULT 0",
+                    'passed_qty' => "ALTER TABLE quality_inspection_items ADD COLUMN passed_qty INT NOT NULL DEFAULT 0",
+                    'rejected_qty' => "ALTER TABLE quality_inspection_items ADD COLUMN rejected_qty INT NOT NULL DEFAULT 0",
+                    'qc_status' => "ALTER TABLE quality_inspection_items ADD COLUMN qc_status ENUM('passed', 'failed', 'rework') DEFAULT 'passed'",
+                    'defect_reason' => "ALTER TABLE quality_inspection_items ADD COLUMN defect_reason VARCHAR(255) NULL",
+                    'remarks' => "ALTER TABLE quality_inspection_items ADD COLUMN remarks VARCHAR(255) NULL"
+                ]
+            ];
+
+            foreach ($ensureCols as $tbl => $colsMap) {
+                $existingCols = $pdo->query("SHOW COLUMNS FROM `{$tbl}`")->fetchAll(PDO::FETCH_COLUMN);
+                foreach ($colsMap as $colName => $alterSql) {
+                    if (!in_array($colName, $existingCols, true)) {
+                        $pdo->exec($alterSql);
+                    }
+                }
+            }
         } catch (Exception $e) {
-            // Non-fatal if table already exists
+            // Non-fatal if permissions restrict DDL
         }
     }
 

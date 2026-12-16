@@ -222,14 +222,14 @@ class QualityController {
                 $stageId,
                 $levelNumber,
                 $inspectorId,
-                $inspectorName,
+                mb_substr($inspectorName, 0, 100),
                 $totalInspected,
                 $passedQty,
                 $rejectedQty,
                 $inspectionDate,
                 $qcStatus,
                 $remarks,
-                $defectReason
+                $defectReason !== null ? mb_substr((string)$defectReason, 0, 255) : null
             ]);
             $inspectionId = $this->db->lastInsertId();
 
@@ -257,6 +257,8 @@ class QualityController {
                 $availNow = intval($compRow['pending_qty']) + intval($compRow['rework_qty']);
                 $handledCompIds[$targetCompId] = true;
 
+                $itemDefect = $pItem['defect_reason'] !== null ? mb_substr((string)$pItem['defect_reason'], 0, 255) : null;
+                $itemRemark = mb_substr((string)($pItem['remarks'] ?? $remarks), 0, 255);
                 $qiiStmt->execute([
                     $inspectionId,
                     intval($compRow['product_id']),
@@ -265,8 +267,8 @@ class QualityController {
                     intval($pItem['passed_qty']),
                     intval($pItem['rejected_qty']),
                     $pItem['qc_status'],
-                    $pItem['defect_reason'],
-                    $pItem['remarks'] ?? $remarks
+                    $itemDefect,
+                    $itemRemark
                 ]);
 
                 WorkOrderStageTracker::applyStageTransition(
@@ -363,7 +365,9 @@ class QualityController {
                 'level_number' => $levelNumber
             ]);
         } catch (Exception $e) {
-            $this->db->rollBack();
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
             Response::error("Failed to record QC verification: " . $e->getMessage());
         }
     }

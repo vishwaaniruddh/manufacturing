@@ -7,3 +7,5 @@ api/config/database.local.php
 *.log
 .DS_Store
 Thumbs.db
+sync_db.php
+sync_db_prod.php
