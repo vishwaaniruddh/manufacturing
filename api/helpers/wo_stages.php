@@ -458,9 +458,9 @@ class WorkOrderStageTracker {
         $updStage = $pdo->prepare("
             UPDATE manufacturing_stages
             SET status = ?,
-                started_at = CASE WHEN ? IN ('in_progress', 'completed') THEN COALESCE(started_at, NOW()) ELSE started_at END,
-                completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, NOW()) ELSE NULL END,
-                operator_name = CASE WHEN ? = 'in_progress' THEN COALESCE(operator_name, 'Assembly Team Line') ELSE operator_name END
+                started_at = CASE WHEN ? = 1 THEN COALESCE(started_at, NOW()) ELSE started_at END,
+                completed_at = CASE WHEN ? = 1 THEN COALESCE(completed_at, NOW()) ELSE NULL END,
+                operator_name = CASE WHEN ? = 1 THEN COALESCE(operator_name, 'Assembly Team Line') ELSE operator_name END
             WHERE work_order_id = ? AND level_number = ?
         ");
 
@@ -491,7 +491,11 @@ class WorkOrderStageTracker {
                 $stStatus = 'pending';
             }
 
-            $updStage->execute([$stStatus, $stStatus, $stStatus, $stStatus, $woId, $lvl]);
+            $isActiveFlag = ($stStatus === 'in_progress' || $stStatus === 'completed') ? 1 : 0;
+            $isCompletedFlag = ($stStatus === 'completed') ? 1 : 0;
+            $isInProgressFlag = ($stStatus === 'in_progress') ? 1 : 0;
+
+            $updStage->execute([$stStatus, $isActiveFlag, $isCompletedFlag, $isInProgressFlag, $woId, $lvl]);
         }
 
         $allCompleted = ($completedComps === $totalComps);

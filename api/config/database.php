@@ -139,6 +139,7 @@ class Database {
                     PDO::ATTR_EMULATE_PREPARES => false,
                 ];
                 $this->conn = new PDO($dsn, $this->username, $this->password, $options);
+                $this->conn->exec("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");
             } catch (PDOException $exception) {
                 http_response_code(500);
                 echo json_encode([
