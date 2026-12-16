@@ -27,7 +27,8 @@ import {
   Package,
   Ticket,
   BarChart3,
-  ArrowRightLeft
+  ArrowRightLeft,
+  Activity
 } from 'lucide-react';
 import { canAccessTab } from '../utils/rbac';
 
@@ -93,6 +94,7 @@ export default function Sidebar({
       key: 'production',
       title: 'Production & Logistics',
       items: [
+        { id: 'production_dashboard', label: 'Production Dashboard', icon: Activity },
         { id: 'mrp', label: 'BOM Inventory & Requisitions', icon: Boxes, badge: counts.requisitions },
         { id: 'manufacturing', label: '5-Level Manufacturing', icon: Hammer, badge: counts.workOrders },
         { id: 'qc', label: 'Quality Control Gates', icon: ClipboardCheck, badge: counts.qc },

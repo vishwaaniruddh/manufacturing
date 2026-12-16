@@ -1,6 +1,7 @@
 <?php
 // api/controllers/ManufacturingController.php
 require_once dirname(__DIR__) . '/helpers/wo_stages.php';
+require_once dirname(__DIR__) . '/helpers/item_sub_materials.php';
 
 class ManufacturingController {
     private $db;
@@ -8,22 +9,61 @@ class ManufacturingController {
     public function __construct($pdo) {
         $this->db = $pdo;
         WorkOrderStageTracker::ensureSchema($this->db);
+        ItemSubMaterialsHelper::ensureSchema($this->db);
+    }
+
+    private function fetchEffectiveSubAssembliesForItem(array $item) {
+        ItemSubMaterialsHelper::ensureSchema($this->db);
+        $poItemId = intval($item['po_item_id'] ?? 0);
+        $productId = intval($item['product_id'] ?? 0);
+        $qty = floatval($item['quantity'] ?? 0);
+        $orderedQty = isset($item['ordered_qty']) ? floatval($item['ordered_qty']) : $qty;
+
+        if ($poItemId > 0) {
+            $customStmt = $this->db->prepare("
+                SELECT ism.sub_product_id, ism.quantity_per_unit, ism.total_required, ism.unit_price AS unit_cost, ism.notes,
+                       p.name, p.sku, p.uom, p.current_stock, p.category
+                FROM purchase_order_item_sub_materials ism
+                JOIN products p ON ism.sub_product_id = p.id
+                WHERE ism.po_item_id = ?
+                ORDER BY ism.id ASC
+            ");
+            $customStmt->execute([$poItemId]);
+            $customRows = $customStmt->fetchAll();
+            if (!empty($customRows)) {
+                $useExactTotal = ($orderedQty > 0 && abs($qty - $orderedQty) < 0.0001);
+                foreach ($customRows as &$cr) {
+                    $cr['effective_required'] = $useExactTotal
+                        ? floatval($cr['total_required'])
+                        : round(floatval($cr['quantity_per_unit']) * $qty, 4);
+                }
+                unset($cr);
+                return $customRows;
+            }
+        }
+
+        $subStmt = $this->db->prepare("
+            SELECT psa.sub_product_id, psa.quantity_required, psa.notes,
+                   p.name, p.sku, p.uom, p.current_stock, p.unit_price as unit_cost, p.category
+            FROM product_sub_assemblies psa
+            JOIN products p ON psa.sub_product_id = p.id
+            WHERE psa.parent_product_id = ?
+        ");
+        $subStmt->execute([$productId]);
+        $rows = $subStmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['effective_required'] = round(floatval($r['quantity_required']) * $qty, 4);
+        }
+        unset($r);
+        return $rows;
     }
 
     private function evaluateBomForItems(array $itemsToCheck) {
         $subProductMap = [];
         foreach ($itemsToCheck as $item) {
-            $subStmt = $this->db->prepare("
-                SELECT psa.sub_product_id, psa.quantity_required, psa.notes,
-                       p.name, p.sku, p.uom, p.current_stock, p.unit_price as unit_cost, p.category
-                FROM product_sub_assemblies psa
-                JOIN products p ON psa.sub_product_id = p.id
-                WHERE psa.parent_product_id = ?
-            ");
-            $subStmt->execute([$item['product_id']]);
-            foreach ($subStmt->fetchAll() as $sub) {
+            foreach ($this->fetchEffectiveSubAssembliesForItem($item) as $sub) {
                 $sId = $sub['sub_product_id'];
-                $requiredForThis = $sub['quantity_required'] * $item['quantity'];
+                $requiredForThis = floatval($sub['effective_required']);
 
                 if (!isset($subProductMap[$sId])) {
                     $subProductMap[$sId] = [
@@ -223,10 +263,16 @@ class ManufacturingController {
                 $remainingQty = max(0.0, $orderedQty - $launchedQty);
 
                 $evalQty = $remainingQty > 0 ? $remainingQty : $orderedQty;
-                $itemEval = $this->evaluateBomForItems([['product_id' => $pId, 'quantity' => $evalQty]]);
+                $poItemId = intval($item['id']);
+                $itemEval = $this->evaluateBomForItems([[
+                    'po_item_id' => $poItemId,
+                    'product_id' => $pId,
+                    'quantity' => $evalQty,
+                    'ordered_qty' => $orderedQty
+                ]]);
 
                 $poItemsAnnotated[] = [
-                    'id' => intval($item['id']),
+                    'id' => $poItemId,
                     'product_id' => $pId,
                     'sku' => $item['sku'],
                     'name' => $item['name'],
@@ -242,11 +288,13 @@ class ManufacturingController {
                     'shortfall_cost' => $itemEval['total_shortfall_cost']
                 ];
 
-                $allCheckItems[] = ['product_id' => $pId, 'quantity' => $orderedQty];
+                $allCheckItems[] = ['po_item_id' => $poItemId, 'product_id' => $pId, 'quantity' => $orderedQty, 'ordered_qty' => $orderedQty];
                 if ($remainingQty > 0) {
-                    $unlaunchedCheckItems[] = ['product_id' => $pId, 'quantity' => $remainingQty];
+                    $unlaunchedCheckItems[] = ['po_item_id' => $poItemId, 'product_id' => $pId, 'quantity' => $remainingQty, 'ordered_qty' => $orderedQty];
                 }
             }
+
+            ItemSubMaterialsHelper::attachToItems($this->db, 'purchase_order_item_sub_materials', 'po_item_id', $poItemsAnnotated);
 
             if ($productId) {
                 $matched = null;
@@ -257,7 +305,12 @@ class ManufacturingController {
                     }
                 }
                 $qtyUse = $targetQty > 0 ? $targetQty : ($matched ? ($matched['remaining_qty'] > 0 ? $matched['remaining_qty'] : $matched['ordered_qty']) : 1);
-                $itemsToCheck = [['product_id' => $productId, 'quantity' => $qtyUse]];
+                $itemsToCheck = [[
+                    'po_item_id' => $matched ? $matched['id'] : 0,
+                    'product_id' => $productId,
+                    'quantity' => $qtyUse,
+                    'ordered_qty' => $matched ? $matched['ordered_qty'] : $qtyUse
+                ]];
             } elseif (!empty($unlaunchedCheckItems)) {
                 $itemsToCheck = $unlaunchedCheckItems;
             } else {
@@ -389,10 +442,22 @@ class ManufacturingController {
     }
 
     /**
-     * Accounts fulfills the purchase requisition: updates raw_materials and sub_products inventory
+     * Inventory / Accounts fulfills the purchase requisition: updates raw_materials and sub_products inventory
      */
     public function fulfillRequisition($id) {
         $b = Response::getBody();
+        $itemQuantities = is_array($b['item_quantities'] ?? null) ? $b['item_quantities'] : [];
+
+        $reqStmt = $this->db->prepare("SELECT * FROM material_requisitions WHERE id = ?");
+        $reqStmt->execute([$id]);
+        $reqRow = $reqStmt->fetch();
+        if (!$reqRow) {
+            Response::error("Material request not found", 404);
+        }
+        if ($reqRow['status'] === 'fulfilled') {
+            Response::error("This material request has already been fulfilled and added to stock.");
+        }
+
         $this->db->beginTransaction();
         try {
             $stmt = $this->db->prepare("SELECT * FROM material_requisition_items WHERE requisition_id = ?");
@@ -404,10 +469,17 @@ class ManufacturingController {
             $updateItem = $this->db->prepare("UPDATE material_requisition_items SET status = 'received' WHERE id = ?");
 
             foreach ($items as $item) {
-                if (($item['item_type'] ?? 'raw_material') === 'sub_product' && !empty($item['sub_product_id'])) {
-                    $updateSubStock->execute([$item['shortfall_qty'], $item['sub_product_id']]);
-                } elseif (!empty($item['raw_material_id'])) {
-                    $updateRawStock->execute([$item['shortfall_qty'], $item['raw_material_id']]);
+                $itemIdKey = (string)$item['id'];
+                $addQty = array_key_exists($itemIdKey, $itemQuantities)
+                    ? max(0.0, floatval($itemQuantities[$itemIdKey]))
+                    : floatval($item['shortfall_qty']);
+
+                if ($addQty > 0) {
+                    if (($item['item_type'] ?? 'raw_material') === 'sub_product' && !empty($item['sub_product_id'])) {
+                        $updateSubStock->execute([$addQty, $item['sub_product_id']]);
+                    } elseif (!empty($item['raw_material_id'])) {
+                        $updateRawStock->execute([$addQty, $item['raw_material_id']]);
+                    }
                 }
                 $updateItem->execute([$item['id']]);
             }
@@ -416,11 +488,13 @@ class ManufacturingController {
             $uStmt->execute([$id]);
 
             $this->db->commit();
-            Audit::log($this->db, 'inventory', 'fulfill', 'MaterialRequisition', (string)$id, "Accounts fulfilled requisition ID {$id}. Purchased & received materials/sub-products into inventory stock.");
+            Audit::log($this->db, 'inventory', 'fulfill', 'MaterialRequisition', $reqRow['requisition_number'] ?? (string)$id, "Inventory fulfilled material request {$reqRow['requisition_number']}. Added requested materials/sub-products into warehouse stock.");
 
-            Response::success("Purchase requisition fulfilled! Materials purchased and added to inventory stock. Manufacturing is now unlocked.");
+            Response::success("Material request fulfilled! Requested stock has been added to inventory. Manufacturing is now unlocked.");
         } catch (Exception $e) {
-            $this->db->rollBack();
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
             Response::error("Failed to fulfill requisition: " . $e->getMessage());
         }
     }
@@ -435,8 +509,8 @@ class ManufacturingController {
                    (SELECT COUNT(*) FROM manufacturing_stages ms WHERE ms.work_order_id = wo.id) as total_stages,
                    (SELECT COUNT(*) FROM quality_inspections qi WHERE qi.work_order_id = wo.id) as inspection_count,
                    (SELECT COUNT(*) FROM dispatches d WHERE d.work_order_id = wo.id) as dispatch_count,
-                   (SELECT COUNT(*) FROM work_order_components woc WHERE woc.work_order_id = wo.id AND woc.status = 'rework') as rework_components_count,
-                   (SELECT COUNT(DISTINCT wocs.level_number) FROM work_order_component_stages wocs WHERE wocs.work_order_id = wo.id AND (wocs.pending_qty + wocs.rework_qty) > 0) as active_levels_count
+                   (SELECT COUNT(*) FROM work_order_components woc WHERE woc.work_order_id = wo.id AND woc.item_type = 'finished_good' AND woc.status = 'rework') as rework_components_count,
+                   (SELECT COUNT(DISTINCT wocs.level_number) FROM work_order_component_stages wocs JOIN work_order_components woc2 ON wocs.component_id = woc2.id WHERE wocs.work_order_id = wo.id AND woc2.item_type = 'finished_good' AND (wocs.pending_qty + wocs.rework_qty) > 0) as active_levels_count
             FROM work_orders wo
             JOIN purchase_orders po ON wo.po_id = po.id
             JOIN customers c ON po.customer_id = c.id
@@ -475,7 +549,7 @@ class ManufacturingController {
         $stmt->execute([$id]);
         $wo = $stmt->fetch();
 
-        // Fetch authoritative per-component summary
+        // Fetch authoritative End Product tracking row (5-level check tracks End Product)
         $compStmt = $this->db->prepare("
             SELECT woc.id as component_id, woc.work_order_id, woc.product_id, woc.item_type,
                    woc.role_notes, woc.target_quantity, woc.passed_quantity, woc.rejected_quantity,
@@ -484,11 +558,43 @@ class ManufacturingController {
                    p.name as product_name, p.sku as product_sku, p.uom
             FROM work_order_components woc
             JOIN products p ON woc.product_id = p.id
-            WHERE woc.work_order_id = ?
-            ORDER BY (woc.item_type = 'finished_good') DESC, woc.id ASC
+            WHERE woc.work_order_id = ? AND woc.item_type = 'finished_good'
+            ORDER BY woc.id ASC
         ");
         $compStmt->execute([$id]);
         $components = $compStmt->fetchAll();
+
+        // Attach read-only list of sub-materials allocated/consumed to manufacture this End Product
+        $poiMatchStmt = $this->db->prepare("SELECT id, quantity FROM purchase_order_items WHERE po_id = ? AND product_id = ? ORDER BY id ASC LIMIT 1");
+        $poiMatchStmt->execute([intval($wo['po_id']), intval($wo['product_id'])]);
+        $poiMatch = $poiMatchStmt->fetch();
+
+        $woTargetQty = floatval($wo['target_quantity'] ?? 0);
+        $effectiveSubs = $this->fetchEffectiveSubAssembliesForItem([
+            'po_item_id' => $poiMatch ? intval($poiMatch['id']) : 0,
+            'product_id' => intval($wo['product_id']),
+            'quantity' => $woTargetQty,
+            'ordered_qty' => $poiMatch ? floatval($poiMatch['quantity']) : $woTargetQty
+        ]);
+
+        $consumedSubs = [];
+        foreach ($effectiveSubs as $subRow) {
+            $perUnit = floatval($subRow['quantity_per_unit'] ?? $subRow['quantity_required'] ?? 0);
+            $totalNeeded = floatval($subRow['effective_required']);
+            $unitPrice = floatval($subRow['unit_cost']);
+            $consumedSubs[] = [
+                'sub_product_id' => intval($subRow['sub_product_id']),
+                'sku' => $subRow['sku'],
+                'name' => $subRow['name'],
+                'uom' => $subRow['uom'],
+                'notes' => $subRow['notes'],
+                'quantity_per_unit' => $perUnit,
+                'total_consumed_qty' => $totalNeeded,
+                'unit_price' => $unitPrice,
+                'total_cost' => round($totalNeeded * $unitPrice, 2)
+            ];
+        }
+        $wo['consumed_sub_materials'] = $consumedSubs;
 
         // Fetch authoritative per-component, per-level unit distribution
         $wocsStmt = $this->db->prepare("
@@ -725,19 +831,21 @@ class ManufacturingController {
 
         $this->db->beginTransaction();
         try {
-            // 1. Deduct sub-assemblies/sub-products if defined
-            $subStmt = $this->db->prepare("
-                SELECT psa.sub_product_id, psa.quantity_required, p.name, p.current_stock
-                FROM product_sub_assemblies psa
-                JOIN products p ON psa.sub_product_id = p.id
-                WHERE psa.parent_product_id = ?
-            ");
-            $subStmt->execute([$productId]);
-            $subs = $subStmt->fetchAll();
+            // 1. Deduct sub-assemblies/sub-products (using PO item overrides if present, else product BOM)
+            $poiMatchStmt = $this->db->prepare("SELECT id, quantity FROM purchase_order_items WHERE po_id = ? AND product_id = ? ORDER BY id ASC LIMIT 1");
+            $poiMatchStmt->execute([$poId, $productId]);
+            $poiMatch = $poiMatchStmt->fetch();
+
+            $subs = $this->fetchEffectiveSubAssembliesForItem([
+                'po_item_id' => $poiMatch ? intval($poiMatch['id']) : 0,
+                'product_id' => $productId,
+                'quantity' => $targetQty,
+                'ordered_qty' => $poiMatch ? floatval($poiMatch['quantity']) : $targetQty
+            ]);
 
             $updateSubStock = $this->db->prepare("UPDATE products SET current_stock = current_stock - ? WHERE id = ?");
             foreach ($subs as $sub) {
-                $needed = $sub['quantity_required'] * $targetQty;
+                $needed = floatval($sub['effective_required']);
                 if ($sub['current_stock'] < $needed) {
                     throw new Exception("Insufficient stock for sub-product: {$sub['name']} (Required: {$needed}, Current Stock: {$sub['current_stock']})");
                 }
@@ -801,25 +909,14 @@ class ManufacturingController {
                 ]);
             }
 
-            // Initialize per-component & per-unit 5-level tracking rows (Finished Good + Sub-Assemblies)
+            // Initialize 5-level tracking for the End Product (sub-materials are consumed above; 5-level QC tracks End Product)
             $compIns = $this->db->prepare("
                 INSERT INTO work_order_components
                 (work_order_id, product_id, item_type, role_notes, target_quantity, passed_quantity, rejected_quantity, current_level, status)
                 VALUES (?, ?, ?, ?, ?, 0, 0, 1, 'in_progress')
             ");
-            $compIns->execute([$woId, $productId, 'finished_good', 'Primary Finished Good', $targetQty]);
+            $compIns->execute([$woId, $productId, 'finished_good', 'End Product', $targetQty]);
             WorkOrderStageTracker::seedStagesForComponent($this->db, $woId, $this->db->lastInsertId(), $targetQty);
-            foreach ($subs as $sub) {
-                $subQty = intval(round(floatval($sub['quantity_required']) * $targetQty));
-                $compIns->execute([
-                    $woId,
-                    intval($sub['sub_product_id']),
-                    'sub_product',
-                    $sub['notes'] ?? null,
-                    $subQty
-                ]);
-                WorkOrderStageTracker::seedStagesForComponent($this->db, $woId, $this->db->lastInsertId(), $subQty);
-            }
 
             // Update PO status to in_production
             $this->db->prepare("UPDATE purchase_orders SET status = 'in_production' WHERE id = ?")->execute([$poId]);
@@ -836,5 +933,482 @@ class ManufacturingController {
             $this->db->rollBack();
             Response::error($e->getMessage());
         }
+    }
+
+    /**
+     * Production Command Dashboard: Full order completion, partial progress, 5-level WIP & QC throughput analytics
+     */
+    public function getProductionDashboard() {
+        $sanitizeDate = function ($val) {
+            if (!is_string($val)) return null;
+            $val = trim($val);
+            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $val) ? $val : null;
+        };
+
+        $fromDate = $sanitizeDate($_GET['from_date'] ?? null);
+        $toDate = $sanitizeDate($_GET['to_date'] ?? null);
+
+        $poWhere = [];
+        $poParams = [];
+        if ($fromDate) {
+            $poWhere[] = "DATE(po.po_date) >= ?";
+            $poParams[] = $fromDate;
+        }
+        if ($toDate) {
+            $poWhere[] = "DATE(po.po_date) <= ?";
+            $poParams[] = $toDate;
+        }
+        $poWhereSql = empty($poWhere) ? '' : (' WHERE ' . implode(' AND ', $poWhere));
+
+        $poStmt = $this->db->prepare("
+            SELECT po.id, po.po_number, po.customer_po_reference, po.po_date, po.delivery_deadline,
+                   po.total_amount, po.status, c.company_name as customer_name,
+                   DATEDIFF(po.delivery_deadline, CURDATE()) as days_left
+            FROM purchase_orders po
+            JOIN customers c ON po.customer_id = c.id
+            {$poWhereSql}
+            ORDER BY po.id DESC
+        ");
+        $poStmt->execute($poParams);
+        $pos = $poStmt->fetchAll();
+
+        $poIds = array_map(function ($r) { return intval($r['id']); }, $pos);
+        $itemsByPo = [];
+        $wosByPo = [];
+        $stagesByWo = [];
+        $dispatchesByWo = [];
+        $dispatchesByPo = [];
+        $pendingReqByPo = [];
+
+        if (!empty($poIds)) {
+            $inList = implode(',', $poIds);
+
+            // PO Line Items
+            $itemRows = $this->db->query("
+                SELECT poi.id, poi.po_id, poi.product_id, poi.quantity, poi.total_price,
+                       p.name as product_name, p.sku as product_sku, p.uom, p.category
+                FROM purchase_order_items poi
+                JOIN products p ON poi.product_id = p.id
+                WHERE poi.po_id IN ({$inList})
+                ORDER BY poi.id ASC
+            ")->fetchAll();
+            foreach ($itemRows as $ir) {
+                $itemsByPo[intval($ir['po_id'])][] = $ir;
+            }
+
+            // Work Orders
+            $woRows = $this->db->query("
+                SELECT wo.*, p.name as product_name, p.sku as product_sku, p.uom
+                FROM work_orders wo
+                JOIN products p ON wo.product_id = p.id
+                WHERE wo.po_id IN ({$inList})
+                ORDER BY wo.id DESC
+            ")->fetchAll();
+
+            $woIds = array_map(function ($w) { return intval($w['id']); }, $woRows);
+            if (!empty($woIds)) {
+                $woIn = implode(',', $woIds);
+                $stRows = $this->db->query("
+                    SELECT wocs.work_order_id, wocs.level_number, wocs.pending_qty, wocs.rework_qty, wocs.passed_qty
+                    FROM work_order_component_stages wocs
+                    JOIN work_order_components woc ON wocs.component_id = woc.id
+                    WHERE wocs.work_order_id IN ({$woIn}) AND woc.item_type = 'finished_good'
+                ")->fetchAll();
+                foreach ($stRows as $sr) {
+                    $wid = intval($sr['work_order_id']);
+                    $lvl = intval($sr['level_number']);
+                    if (!isset($stagesByWo[$wid][$lvl])) {
+                        $stagesByWo[$wid][$lvl] = ['pending_qty' => 0, 'rework_qty' => 0, 'passed_qty' => 0];
+                    }
+                    $stagesByWo[$wid][$lvl]['pending_qty'] += intval($sr['pending_qty']);
+                    $stagesByWo[$wid][$lvl]['rework_qty'] += intval($sr['rework_qty']);
+                    $stagesByWo[$wid][$lvl]['passed_qty'] += intval($sr['passed_qty']);
+                }
+            }
+
+            // Dispatches
+            $dispRows = $this->db->query("
+                SELECT id, po_id, work_order_id, status
+                FROM dispatches
+                WHERE po_id IN ({$inList}) AND status != 'returned'
+            ")->fetchAll();
+            foreach ($dispRows as $dr) {
+                $dispatchesByPo[intval($dr['po_id'])][] = $dr;
+                if (!empty($dr['work_order_id'])) {
+                    $dispatchesByWo[intval($dr['work_order_id'])] = $dr['status'];
+                }
+            }
+
+            // Pending Requisitions
+            $reqRows = $this->db->query("
+                SELECT po_id, COUNT(*) as cnt
+                FROM material_requisitions
+                WHERE po_id IN ({$inList}) AND status IN ('pending_purchase', 'partially_fulfilled')
+                GROUP BY po_id
+            ")->fetchAll();
+            foreach ($reqRows as $rr) {
+                $pendingReqByPo[intval($rr['po_id'])] = intval($rr['cnt']);
+            }
+
+            foreach ($woRows as $wo) {
+                $wosByPo[intval($wo['po_id'])][] = $wo;
+            }
+        }
+
+        // Global level WIP accumulator (L1..L5)
+        $levelWip = [];
+        for ($l = 1; $l <= 5; $l++) {
+            $levelWip[$l] = ['level' => $l, 'pending_qty' => 0, 'rework_qty' => 0, 'passed_qty' => 0];
+        }
+
+        $productAgg = [];
+        $allWorkOrdersList = [];
+        $ordersOut = [];
+
+        $summary = [
+            'total_orders' => 0,
+            'completed_orders' => 0,
+            'partial_orders' => 0,
+            'in_progress_orders' => 0,
+            'pending_orders' => 0,
+            'cancelled_orders' => 0,
+            'overdue_orders' => 0,
+            'due_7d_orders' => 0,
+            'total_ordered_units' => 0.0,
+            'total_launched_units' => 0.0,
+            'total_unlaunched_units' => 0.0,
+            'total_completed_units' => 0.0,
+            'total_wip_units' => 0.0,
+            'total_rework_units' => 0.0,
+            'total_dispatched_units' => 0.0,
+            'overall_completion_pct' => 0.0,
+            'overall_floor_progress_pct' => 0.0,
+            'total_work_orders' => 0,
+            'wo_completed' => 0,
+            'wo_in_progress' => 0,
+            'wo_partial_split' => 0,
+            'wo_on_hold' => 0,
+            'pending_requisitions' => 0
+        ];
+
+        $totalPassedStepsAllOrders = 0.0;
+
+        foreach ($pos as $po) {
+            $poId = intval($po['id']);
+            $poItems = $itemsByPo[$poId] ?? [];
+            $poWos = $wosByPo[$poId] ?? [];
+            $isCancelled = ($po['status'] === 'cancelled');
+
+            $orderedUnits = 0.0;
+            $itemLaunchedMap = [];
+            $itemCompletedMap = [];
+            $itemReworkMap = [];
+
+            foreach ($poItems as $it) {
+                $orderedUnits += floatval($it['quantity']);
+            }
+
+            $poLevels = [];
+            for ($l = 1; $l <= 5; $l++) {
+                $poLevels[$l] = ['pending_qty' => 0, 'rework_qty' => 0, 'passed_qty' => 0];
+            }
+
+            $launchedUnits = 0.0;
+            $completedUnits = 0.0;
+            $reworkUnits = 0.0;
+            $dispatchedUnits = 0.0;
+            $passedStageSteps = 0.0;
+            $formattedWos = [];
+
+            foreach ($poWos as $wo) {
+                $wid = intval($wo['id']);
+                $pid = intval($wo['product_id']);
+                $targetQty = floatval($wo['target_quantity']);
+                $woCompleted = ($wo['status'] === 'completed' && floatval($wo['completed_quantity']) <= 0)
+                    ? $targetQty
+                    : floatval($wo['completed_quantity']);
+                $launchedUnits += $targetQty;
+                $completedUnits += $woCompleted;
+
+                $itemLaunchedMap[$pid] = ($itemLaunchedMap[$pid] ?? 0.0) + $targetQty;
+                $itemCompletedMap[$pid] = ($itemCompletedMap[$pid] ?? 0.0) + $woCompleted;
+
+                if (isset($dispatchesByWo[$wid])) {
+                    $dispatchedUnits += $woCompleted;
+                }
+
+                // Stage distribution (fallback to current_level if stages not seeded yet)
+                $dist = [];
+                $woRework = 0;
+                $woPassedSteps = 0;
+                $activeLevelsCount = 0;
+
+                if (isset($stagesByWo[$wid])) {
+                    for ($l = 1; $l <= 5; $l++) {
+                        $row = $stagesByWo[$wid][$l] ?? ['pending_qty' => 0, 'rework_qty' => 0, 'passed_qty' => 0];
+                        $dist[$l] = $row;
+                        $poLevels[$l]['pending_qty'] += $row['pending_qty'];
+                        $poLevels[$l]['rework_qty'] += $row['rework_qty'];
+                        $poLevels[$l]['passed_qty'] += $row['passed_qty'];
+                        $levelWip[$l]['pending_qty'] += $row['pending_qty'];
+                        $levelWip[$l]['rework_qty'] += $row['rework_qty'];
+                        $levelWip[$l]['passed_qty'] += $row['passed_qty'];
+                        $woRework += $row['rework_qty'];
+                        $woPassedSteps += $row['passed_qty'];
+                        if (($row['pending_qty'] + $row['rework_qty']) > 0) {
+                            $activeLevelsCount++;
+                        }
+                    }
+                } else {
+                    $curLvl = max(1, min(5, intval($wo['current_level'])));
+                    $remQty = max(0, intval($targetQty - $woCompleted));
+                    for ($l = 1; $l <= 5; $l++) {
+                        $pQty = ($wo['status'] !== 'completed' && $l === $curLvl) ? $remQty : 0;
+                        $pasQty = ($wo['status'] === 'completed' || $l < $curLvl) ? intval($targetQty) : intval($woCompleted);
+                        $row = ['pending_qty' => $pQty, 'rework_qty' => 0, 'passed_qty' => $pasQty];
+                        $dist[$l] = $row;
+                        $poLevels[$l]['pending_qty'] += $pQty;
+                        $poLevels[$l]['passed_qty'] += $pasQty;
+                        $levelWip[$l]['pending_qty'] += $pQty;
+                        $levelWip[$l]['passed_qty'] += $pasQty;
+                        $woPassedSteps += $pasQty;
+                    }
+                    if ($remQty > 0) $activeLevelsCount = 1;
+                }
+
+                $reworkUnits += $woRework;
+                $itemReworkMap[$pid] = ($itemReworkMap[$pid] ?? 0.0) + $woRework;
+                $passedStageSteps += $woPassedSteps;
+
+                $woCompPct = $targetQty > 0 ? round(min(100.0, ($woCompleted / $targetQty) * 100.0), 1) : 0.0;
+                $woFloorPct = $targetQty > 0 ? round(min(100.0, ($woPassedSteps / ($targetQty * 5.0)) * 100.0), 1) : 0.0;
+                $isPartialSplit = ($wo['status'] !== 'completed') && ($activeLevelsCount > 1 || ($woCompleted > 0 && $woCompleted < $targetQty) || $woPassedSteps > 0);
+
+                $woEntry = [
+                    'id' => $wid,
+                    'work_order_number' => $wo['work_order_number'],
+                    'po_id' => $poId,
+                    'po_number' => $po['po_number'],
+                    'customer_name' => $po['customer_name'],
+                    'product_id' => $pid,
+                    'product_name' => $wo['product_name'],
+                    'product_sku' => $wo['product_sku'],
+                    'uom' => $wo['uom'],
+                    'target_quantity' => intval($targetQty),
+                    'completed_quantity' => intval($woCompleted),
+                    'rejected_quantity' => intval($wo['rejected_quantity']),
+                    'rework_units' => $woRework,
+                    'current_level' => intval($wo['current_level']),
+                    'status' => $wo['status'],
+                    'start_date' => $wo['start_date'],
+                    'completion_date' => $wo['completion_date'],
+                    'completion_pct' => $woCompPct,
+                    'floor_progress_pct' => $woFloorPct,
+                    'is_partial_split' => $isPartialSplit,
+                    'dispatch_status' => $dispatchesByWo[$wid] ?? null,
+                    'stage_distribution' => $dist
+                ];
+
+                $formattedWos[] = $woEntry;
+                $allWorkOrdersList[] = $woEntry;
+
+                $summary['total_work_orders']++;
+                if ($wo['status'] === 'completed') {
+                    $summary['wo_completed']++;
+                } elseif (in_array($wo['status'], ['on_hold', 'failed'], true)) {
+                    $summary['wo_on_hold']++;
+                } else {
+                    $summary['wo_in_progress']++;
+                }
+                if ($isPartialSplit) {
+                    $summary['wo_partial_split']++;
+                }
+            }
+
+            $unlaunchedUnits = max(0.0, $orderedUnits - $launchedUnits);
+            $wipUnits = max(0.0, $launchedUnits - $completedUnits);
+            $completionPct = $orderedUnits > 0 ? round(min(100.0, ($completedUnits / $orderedUnits) * 100.0), 1) : 0.0;
+            $floorProgressPct = $orderedUnits > 0 ? round(min(100.0, ($passedStageSteps / ($orderedUnits * 5.0)) * 100.0), 1) : 0.0;
+
+            if ($isCancelled) {
+                $completionState = 'cancelled';
+            } elseif (($orderedUnits > 0 && $completedUnits >= $orderedUnits) || $po['status'] === 'completed') {
+                $completionState = 'completed';
+            } elseif ($completedUnits > 0 || $passedStageSteps > 0 || ($launchedUnits > 0 && $launchedUnits < $orderedUnits)) {
+                $completionState = 'partial';
+            } elseif ($launchedUnits > 0) {
+                $completionState = 'in_progress';
+            } else {
+                $completionState = 'pending';
+            }
+
+            $daysLeft = intval($po['days_left']);
+            $isOverdue = !in_array($completionState, ['completed', 'cancelled'], true) && $daysLeft < 0;
+            $isDue7d = !in_array($completionState, ['completed', 'cancelled'], true) && $daysLeft >= 0 && $daysLeft <= 7;
+
+            $formattedItems = [];
+            foreach ($poItems as $it) {
+                $pid = intval($it['product_id']);
+                $ordQ = floatval($it['quantity']);
+                $lnchQ = min($ordQ, $itemLaunchedMap[$pid] ?? 0.0);
+                $compQ = min($ordQ, $itemCompletedMap[$pid] ?? 0.0);
+                $remQ = max(0.0, $ordQ - ($itemLaunchedMap[$pid] ?? 0.0));
+                $formattedItems[] = [
+                    'id' => intval($it['id']),
+                    'product_id' => $pid,
+                    'product_name' => $it['product_name'],
+                    'product_sku' => $it['product_sku'],
+                    'uom' => $it['uom'],
+                    'ordered_qty' => $ordQ,
+                    'launched_qty' => $itemLaunchedMap[$pid] ?? 0.0,
+                    'completed_qty' => $itemCompletedMap[$pid] ?? 0.0,
+                    'remaining_to_launch' => $remQ,
+                    'rework_units' => $itemReworkMap[$pid] ?? 0.0,
+                    'completion_pct' => $ordQ > 0 ? round(min(100.0, ($compQ / $ordQ) * 100.0), 1) : 0.0
+                ];
+
+                if (!$isCancelled) {
+                    if (!isset($productAgg[$pid])) {
+                        $productAgg[$pid] = [
+                            'product_id' => $pid,
+                            'sku' => $it['product_sku'],
+                            'name' => $it['product_name'],
+                            'uom' => $it['uom'],
+                            'ordered_units' => 0.0,
+                            'launched_units' => 0.0,
+                            'completed_units' => 0.0,
+                            'wip_units' => 0.0,
+                            'pending_launch_units' => 0.0,
+                            'order_count' => 0
+                        ];
+                    }
+                    $productAgg[$pid]['ordered_units'] += $ordQ;
+                    $productAgg[$pid]['launched_units'] += $lnchQ;
+                    $productAgg[$pid]['completed_units'] += $compQ;
+                    $productAgg[$pid]['wip_units'] += max(0.0, $lnchQ - $compQ);
+                    $productAgg[$pid]['pending_launch_units'] += $remQ;
+                    $productAgg[$pid]['order_count']++;
+                }
+            }
+
+            $pendingReqsForPo = $pendingReqByPo[$poId] ?? 0;
+
+            $ordersOut[] = [
+                'po_id' => $poId,
+                'po_number' => $po['po_number'],
+                'customer_po_reference' => $po['customer_po_reference'],
+                'customer_name' => $po['customer_name'],
+                'po_date' => $po['po_date'],
+                'delivery_deadline' => $po['delivery_deadline'],
+                'days_left' => $daysLeft,
+                'po_status' => $po['status'],
+                'total_amount' => floatval($po['total_amount']),
+                'ordered_units' => $orderedUnits,
+                'launched_units' => $launchedUnits,
+                'unlaunched_units' => $unlaunchedUnits,
+                'completed_units' => $completedUnits,
+                'wip_units' => $wipUnits,
+                'rework_units' => $reworkUnits,
+                'dispatched_units' => $dispatchedUnits,
+                'completion_pct' => $completionPct,
+                'floor_progress_pct' => $floorProgressPct,
+                'completion_state' => $completionState,
+                'is_overdue' => $isOverdue,
+                'is_due_7d' => $isDue7d,
+                'pending_requisitions' => $pendingReqsForPo,
+                'level_breakdown' => $poLevels,
+                'items' => $formattedItems,
+                'work_orders' => $formattedWos
+            ];
+
+            $summary['total_orders']++;
+            if ($completionState === 'completed') $summary['completed_orders']++;
+            elseif ($completionState === 'partial') $summary['partial_orders']++;
+            elseif ($completionState === 'in_progress') $summary['in_progress_orders']++;
+            elseif ($completionState === 'pending') $summary['pending_orders']++;
+            elseif ($completionState === 'cancelled') $summary['cancelled_orders']++;
+
+            if ($isOverdue) $summary['overdue_orders']++;
+            if ($isDue7d) $summary['due_7d_orders']++;
+
+            if (!$isCancelled) {
+                $summary['total_ordered_units'] += $orderedUnits;
+                $summary['total_launched_units'] += $launchedUnits;
+                $summary['total_unlaunched_units'] += $unlaunchedUnits;
+                $summary['total_completed_units'] += $completedUnits;
+                $summary['total_wip_units'] += $wipUnits;
+                $summary['total_rework_units'] += $reworkUnits;
+                $summary['total_dispatched_units'] += $dispatchedUnits;
+                $totalPassedStepsAllOrders += $passedStageSteps;
+                $summary['pending_requisitions'] += $pendingReqsForPo;
+            }
+        }
+
+        if ($summary['total_ordered_units'] > 0) {
+            $summary['overall_completion_pct'] = round(min(100.0, ($summary['total_completed_units'] / $summary['total_ordered_units']) * 100.0), 1);
+            $summary['overall_floor_progress_pct'] = round(min(100.0, ($totalPassedStepsAllOrders / ($summary['total_ordered_units'] * 5.0)) * 100.0), 1);
+        }
+
+        // Daily QC & Production Throughput Trend
+        $qcWhere = [];
+        $qcParams = [];
+        if ($fromDate) {
+            $qcWhere[] = "DATE(inspection_date) >= ?";
+            $qcParams[] = $fromDate;
+        }
+        if ($toDate) {
+            $qcWhere[] = "DATE(inspection_date) <= ?";
+            $qcParams[] = $toDate;
+        }
+        $qcWhereSql = empty($qcWhere) ? '' : (' WHERE ' . implode(' AND ', $qcWhere));
+
+        $qcTrendStmt = $this->db->prepare("
+            SELECT DATE(inspection_date) as dt,
+                   COUNT(*) as inspection_count,
+                   COALESCE(SUM(passed_qty), 0) as passed_units,
+                   COALESCE(SUM(rejected_qty), 0) as rejected_units
+            FROM quality_inspections
+            {$qcWhereSql}
+            GROUP BY DATE(inspection_date)
+            ORDER BY dt ASC
+        ");
+        $qcTrendStmt->execute($qcParams);
+        $qcTrendRows = $qcTrendStmt->fetchAll();
+
+        $qcAggStmt = $this->db->prepare("
+            SELECT COUNT(*) as total_inspections,
+                   SUM(CASE WHEN qc_status='passed' THEN 1 ELSE 0 END) as passed_count,
+                   SUM(CASE WHEN qc_status='rework' THEN 1 ELSE 0 END) as rework_count,
+                   SUM(CASE WHEN qc_status='failed' THEN 1 ELSE 0 END) as failed_count,
+                   COALESCE(SUM(passed_qty), 0) as passed_units,
+                   COALESCE(SUM(rejected_qty), 0) as rejected_units
+            FROM quality_inspections
+            {$qcWhereSql}
+        ");
+        $qcAggStmt->execute($qcParams);
+        $qcAgg = $qcAggStmt->fetch() ?: [];
+        $qcPassedU = intval($qcAgg['passed_units'] ?? 0);
+        $qcRejU = intval($qcAgg['rejected_units'] ?? 0);
+        $qcTotalU = $qcPassedU + $qcRejU;
+        $summary['qc_total_inspections'] = intval($qcAgg['total_inspections'] ?? 0);
+        $summary['qc_passed_units'] = $qcPassedU;
+        $summary['qc_rejected_units'] = $qcRejU;
+        $summary['qc_unit_yield_pct'] = $qcTotalU > 0 ? round(($qcPassedU / $qcTotalU) * 100.0, 1) : 100.0;
+
+        // Sort product breakdown by ordered_units descending
+        $productBreakdown = array_values($productAgg);
+        usort($productBreakdown, function ($a, $b) {
+            return $b['ordered_units'] <=> $a['ordered_units'];
+        });
+
+        Response::success("Production dashboard fetched", [
+            'date_range' => ['from_date' => $fromDate, 'to_date' => $toDate],
+            'summary' => $summary,
+            'level_wip' => array_values($levelWip),
+            'daily_throughput' => $qcTrendRows,
+            'product_breakdown' => array_slice($productBreakdown, 0, 12),
+            'orders' => $ordersOut,
+            'work_orders' => $allWorkOrdersList
+        ]);
     }
 }

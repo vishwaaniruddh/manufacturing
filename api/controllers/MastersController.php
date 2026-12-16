@@ -420,6 +420,12 @@ class MastersController {
         }
 
         $sku = trim($b['sku']);
+        $dupStmt = $this->db->prepare("SELECT id FROM products WHERE sku = ? LIMIT 1");
+        $dupStmt->execute([$sku]);
+        if ($dupStmt->fetch()) {
+            Response::error("A product or sub-material with SKU '{$sku}' already exists in Product Inventory.");
+        }
+
         $productType = in_array($b['product_type'] ?? '', ['finished_good', 'sub_assembly'], true)
             ? $b['product_type']
             : (stripos($sku, 'SUB-') === 0 ? 'sub_assembly' : 'finished_good');
@@ -434,7 +440,7 @@ class MastersController {
                 $sku,
                 trim($b['name']),
                 $b['description'] ?? null,
-                $b['category'] ?? 'Industrial',
+                $b['category'] ?? ($productType === 'sub_assembly' ? 'Sub-Material' : 'Finished Good'),
                 $productType,
                 $b['uom'] ?? 'Units',
                 floatval($b['unit_price'] ?? 0),
@@ -446,8 +452,15 @@ class MastersController {
 
             $this->syncProductRecipe($productId, $b);
 
+            $createdStmt = $this->db->prepare("SELECT * FROM products WHERE id = ?");
+            $createdStmt->execute([$productId]);
+            $created = $createdStmt->fetch();
+
             $this->db->commit();
-            Response::success("Product created with BOM & sub-assemblies", ["id" => $productId], 201);
+            Response::success("Product created with BOM & sub-assemblies", [
+                "id" => $productId,
+                "product" => $created
+            ], 201);
         } catch (Exception $e) {
             $this->db->rollBack();
             Response::error("Failed to create product: " . $e->getMessage());
@@ -502,6 +515,21 @@ class MastersController {
             $this->db->rollBack();
             Response::error("Failed to update product: " . $e->getMessage());
         }
+    }
+
+    public function addProductStock($id) {
+        $b = Response::getBody();
+        $id = intval($id ?: ($b['id'] ?? 0));
+        $qty = floatval($b['quantity'] ?? 0);
+        if ($id <= 0 || $qty <= 0) {
+            Response::error("Valid product ID and positive quantity are required to add stock");
+        }
+        $stmt = $this->db->prepare("UPDATE products SET current_stock = current_stock + ? WHERE id = ?");
+        $stmt->execute([$qty, $id]);
+        if ($stmt->rowCount() === 0) {
+            Response::error("Product not found", 404);
+        }
+        Response::success("Product stock updated successfully");
     }
 
     public function deleteProduct($id) {

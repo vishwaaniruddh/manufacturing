@@ -150,10 +150,18 @@ try {
                 elseif ($method === 'PUT') $mastersCtrl->updateVendor($id);
                 elseif ($method === 'DELETE') $mastersCtrl->deleteVendor($id);
             } elseif ($master === 'products') {
-                if ($method === 'GET') $mastersCtrl->getProducts();
-                elseif ($method === 'POST') $mastersCtrl->createProduct();
-                elseif ($method === 'PUT') $mastersCtrl->updateProduct($id);
-                elseif ($method === 'DELETE') $mastersCtrl->deleteProduct($id);
+                if ($id === 'add_stock' && $method === 'POST') {
+                    $b = Response::getBody();
+                    $mastersCtrl->addProductStock($b['id'] ?? 0);
+                } elseif ($method === 'GET') {
+                    $mastersCtrl->getProducts();
+                } elseif ($method === 'POST') {
+                    $mastersCtrl->createProduct();
+                } elseif ($method === 'PUT') {
+                    $mastersCtrl->updateProduct($id);
+                } elseif ($method === 'DELETE') {
+                    $mastersCtrl->deleteProduct($id);
+                }
             } elseif ($master === 'raw_materials') {
                 if ($id === 'add_stock' && $method === 'POST') {
                     $b = Response::getBody();
@@ -284,7 +292,9 @@ try {
 
         // === MANUFACTURING & MRP ===
         case 'manufacturing':
-            if ($actionOrId === 'check_materials' && $method === 'POST') {
+            if ($actionOrId === 'dashboard' && $method === 'GET') {
+                $mfgCtrl->getProductionDashboard();
+            } elseif ($actionOrId === 'check_materials' && $method === 'POST') {
                 $mfgCtrl->checkMaterials();
             } elseif ($actionOrId === 'requisitions') {
                 if ($subAction && ($parts[3] ?? '') === 'fulfill' && $method === 'POST') {

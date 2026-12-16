@@ -1,11 +1,13 @@
 <?php
 // api/controllers/QuotationController.php
+require_once dirname(__DIR__) . '/helpers/item_sub_materials.php';
 
 class QuotationController {
     private $db;
 
     public function __construct($pdo) {
         $this->db = $pdo;
+        ItemSubMaterialsHelper::ensureSchema($this->db);
     }
 
     public function getAll() {
@@ -87,6 +89,7 @@ class QuotationController {
         ");
         $iStmt->execute([$id]);
         $quotation['items'] = $iStmt->fetchAll();
+        ItemSubMaterialsHelper::attachToItems($this->db, 'quotation_item_sub_materials', 'quotation_item_id', $quotation['items']);
 
         $poStmt = $this->db->prepare("SELECT * FROM purchase_orders WHERE quotation_id = ?");
         $poStmt->execute([$id]);
@@ -188,6 +191,16 @@ class QuotationController {
                     $taxPct,
                     $lineTotalWithTax
                 ]);
+                $qiId = intval($this->db->lastInsertId());
+
+                if (isset($item['sub_materials']) && is_array($item['sub_materials'])) {
+                    $normalizedSubs = ItemSubMaterialsHelper::normalizeSubMaterials($item['sub_materials'], $qty);
+                    ItemSubMaterialsHelper::saveForItem($this->db, 'quotation_item_sub_materials', 'quotation_item_id', $qiId, $normalizedSubs);
+                }
+            }
+
+            if (!empty($b['stock_updates'])) {
+                ItemSubMaterialsHelper::applyStockUpdates($this->db, $b['stock_updates'], 'quotations', $quotationNumber);
             }
 
             $this->db->commit();
@@ -200,13 +213,19 @@ class QuotationController {
                 "total_amount" => $totalAmount
             ], 201);
         } catch (Exception $e) {
-            $this->db->rollBack();
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
             Response::error("Failed to create quotation: " . $e->getMessage());
         }
     }
 
     public function update($id) {
         $b = Response::getBody();
+        $qRefStmt = $this->db->prepare("SELECT quotation_number FROM quotations WHERE id = ?");
+        $qRefStmt->execute([$id]);
+        $qNumber = $qRefStmt->fetchColumn() ?: ('QT-' . $id);
+
         $this->db->beginTransaction();
         try {
             $subtotal = 0;
@@ -238,6 +257,12 @@ class QuotationController {
                         $taxPct,
                         $lineTotalWithTax
                     ]);
+                    $qiId = intval($this->db->lastInsertId());
+
+                    if (isset($item['sub_materials']) && is_array($item['sub_materials'])) {
+                        $normalizedSubs = ItemSubMaterialsHelper::normalizeSubMaterials($item['sub_materials'], $qty);
+                        ItemSubMaterialsHelper::saveForItem($this->db, 'quotation_item_sub_materials', 'quotation_item_id', $qiId, $normalizedSubs);
+                    }
                 }
             } else {
                 // Keep existing subtotal & tax
@@ -246,6 +271,10 @@ class QuotationController {
                 $taxAmount = $q['tax_amount'];
             }
             $totalAmount = $subtotal + $taxAmount;
+
+            if (!empty($b['stock_updates'])) {
+                ItemSubMaterialsHelper::applyStockUpdates($this->db, $b['stock_updates'], 'quotations', $qNumber);
+            }
 
             $stmt = $this->db->prepare("
                 UPDATE quotations
@@ -266,7 +295,9 @@ class QuotationController {
             $this->db->commit();
             Response::success("Quotation updated successfully");
         } catch (Exception $e) {
-            $this->db->rollBack();
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
             Response::error("Failed to update quotation: " . $e->getMessage());
         }
     }

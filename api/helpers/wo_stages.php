@@ -47,8 +47,8 @@ class WorkOrderStageTracker {
     public static function ensureSeeded($pdo, $woId, $woRow) {
         self::ensureSchema($pdo);
 
-        // 1. Guarantee parent work_order_components rows exist
-        $compChk = $pdo->prepare("SELECT COUNT(*) FROM work_order_components WHERE work_order_id = ?");
+        // 1. Guarantee parent End Product (finished_good) row exists in work_order_components
+        $compChk = $pdo->prepare("SELECT COUNT(*) FROM work_order_components WHERE work_order_id = ? AND item_type = 'finished_good'");
         $compChk->execute([$woId]);
         if (intval($compChk->fetchColumn()) === 0) {
             $woStatus = $woRow['status'] ?? 'in_progress';
@@ -66,42 +66,26 @@ class WorkOrderStageTracker {
                 $woId,
                 intval($woRow['product_id']),
                 'finished_good',
-                'Primary Finished Good',
+                'End Product',
                 $targetQty,
                 $fgPassed,
                 intval($woRow['rejected_quantity'] ?? 0),
                 $compLevel,
                 $compStatus
             ]);
-
-            $subStmt = $pdo->prepare("
-                SELECT sub_product_id, quantity_required, notes
-                FROM product_sub_assemblies
-                WHERE parent_product_id = ?
-            ");
-            $subStmt->execute([intval($woRow['product_id'])]);
-            foreach ($subStmt->fetchAll() as $sub) {
-                $subQty = intval(round(floatval($sub['quantity_required']) * $targetQty));
-                $ins->execute([
-                    $woId,
-                    intval($sub['sub_product_id']),
-                    'sub_product',
-                    $sub['notes'],
-                    $subQty,
-                    ($woStatus === 'completed') ? $subQty : 0,
-                    0,
-                    $compLevel,
-                    $compStatus
-                ]);
-            }
         }
 
-        // 2. Seed missing per-level rows for each component
-        $cStmt = $pdo->prepare("SELECT * FROM work_order_components WHERE work_order_id = ? ORDER BY id ASC");
+        // 2. Seed missing per-level rows for End Product (5-level check tracks End Product)
+        $cStmt = $pdo->prepare("SELECT * FROM work_order_components WHERE work_order_id = ? AND item_type = 'finished_good' ORDER BY id ASC");
         $cStmt->execute([$woId]);
         $components = $cStmt->fetchAll();
 
-        $stChk = $pdo->prepare("SELECT COUNT(*) FROM work_order_component_stages WHERE work_order_id = ?");
+        $stChk = $pdo->prepare("
+            SELECT COUNT(*)
+            FROM work_order_component_stages wocs
+            JOIN work_order_components woc ON wocs.component_id = woc.id
+            WHERE wocs.work_order_id = ? AND woc.item_type = 'finished_good'
+        ");
         $stChk->execute([$woId]);
         $existingStageRows = intval($stChk->fetchColumn());
         if ($existingStageRows >= count($components) * 5 && count($components) > 0) {
@@ -281,7 +265,7 @@ class WorkOrderStageTracker {
      * strictly from per-unit stage quantities.
      */
     public static function reconcile($pdo, $woId, $fallbackPassed = 0) {
-        $cStmt = $pdo->prepare("SELECT * FROM work_order_components WHERE work_order_id = ? ORDER BY id ASC");
+        $cStmt = $pdo->prepare("SELECT * FROM work_order_components WHERE work_order_id = ? AND item_type = 'finished_good' ORDER BY id ASC");
         $cStmt->execute([$woId]);
         $components = $cStmt->fetchAll();
         $totalComps = count($components);

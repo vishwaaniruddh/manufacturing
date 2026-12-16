@@ -11,7 +11,8 @@ import {
   History,
   X,
   AlertTriangle,
-  ArrowRight
+  ArrowRight,
+  Layers
 } from 'lucide-react';
 import { hasPermission } from '../utils/rbac';
 import { MediaUploader, MediaGallery } from '../components/MediaUploader';
@@ -245,7 +246,8 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
     );
   }
 
-  const components = wo.product_components || [];
+  const components = (wo.product_components || []).filter((c) => c.item_type === 'finished_good');
+  const consumedSubMaterials = wo.consumed_sub_materials || [];
   const reworkComponents = components.filter((c) => c.component_status === 'rework');
   const completedComponents = components.filter((c) => c.component_status === 'completed');
   const isLevel5Completed =
@@ -288,9 +290,12 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
               <h1 className="text-sm font-semibold text-slate-900">{wo.product_name}</h1>
               {reworkComponents.length > 0 && (
                 <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                  <AlertTriangle className="h-3 w-3 text-amber-600" /> {reworkComponents.length} Component Rework Held
+                  <AlertTriangle className="h-3 w-3 text-amber-600" /> Rework Held
                 </span>
               )}
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                End Product Tracking
+              </span>
             </div>
             <p className="text-[11px] text-slate-500 mt-0.5">
               Client: {wo.customer_name} • PO: {wo.po_number} • Target: {wo.target_quantity} {wo.uom}
@@ -321,16 +326,68 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
         </div>
       </div>
 
-      {/* 5-STAGE SEQUENTIAL PIPELINE (Independent Per-Component Progression) */}
+      {/* Read-only Allocated Sub-Materials Reference (consumed for this End Product) */}
+      {consumedSubMaterials.length > 0 && (
+        <details open className="bg-white rounded-lg border border-indigo-200/80 shadow-xs overflow-hidden">
+          <summary className="px-3.5 py-2.5 bg-indigo-50/40 cursor-pointer flex flex-wrap items-center justify-between gap-2 text-xs list-none">
+            <span className="flex items-center gap-2 font-semibold text-indigo-950">
+              <Layers className="h-3.5 w-3.5 text-indigo-600" />
+              Sub-Materials Allocated for {wo.product_name} ({consumedSubMaterials.length} item{consumedSubMaterials.length === 1 ? '' : 's'})
+            </span>
+            <span className="text-[11px] text-indigo-700 font-medium">
+              Deducted from Product Inventory · Click to Hide / Show
+            </span>
+          </summary>
+          <div className="overflow-x-auto border-t border-indigo-100">
+            <table className="w-full text-left text-[11px]">
+              <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
+                <tr>
+                  <th scope="col" className="px-3 py-1.5 w-8 text-center">#</th>
+                  <th scope="col" className="px-3 py-1.5">Sub-Material</th>
+                  <th scope="col" className="px-3 py-1.5 text-center">Qty / Unit</th>
+                  <th scope="col" className="px-3 py-1.5 text-center">Total Allocated</th>
+                  <th scope="col" className="px-3 py-1.5 text-right">Unit Price</th>
+                  <th scope="col" className="px-3 py-1.5 text-right">Total Cost</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {consumedSubMaterials.map((sub, sIdx) => (
+                  <tr key={sub.sub_product_id}>
+                    <td className="px-3 py-1.5 text-center font-mono text-[10px] font-semibold text-indigo-600">{sIdx + 1})</td>
+                    <td className="px-3 py-1.5">
+                      <span className="font-semibold text-slate-900">{sub.name}</span>{' '}
+                      <span className="font-mono text-[10px] text-indigo-600">({sub.sku})</span>
+                    </td>
+                    <td className="px-3 py-1.5 text-center font-mono text-slate-600">
+                      {sub.quantity_per_unit} {sub.uom}
+                    </td>
+                    <td className="px-3 py-1.5 text-center font-semibold text-slate-900">
+                      {sub.total_consumed_qty} {sub.uom}
+                    </td>
+                    <td className="px-3 py-1.5 text-right text-slate-600">
+                      ₹{Number(sub.unit_price || 0).toLocaleString()}
+                    </td>
+                    <td className="px-3 py-1.5 text-right font-semibold text-slate-900">
+                      ₹{Number(sub.total_cost || 0).toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
+
+      {/* 5-STAGE SEQUENTIAL PIPELINE (End Product Per-Unit Progression) */}
       <div className="bg-white rounded-lg p-3.5 border border-slate-200/90 shadow-xs space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
               <Hammer className="h-3.5 w-3.5 text-slate-700" />
-              5 Sequential Stages &amp; Independent Component QC Gates
+              5 Sequential Stages &amp; End Product QC Gates
             </h2>
             <p className="text-[11px] text-slate-500">
-              Passed components immediately advance to the next level while rejected/rework components remain at their current level for rework.
+              Tracking the End Product across Levels 1 to 5. Passed units advance immediately to the next level while rejected/rework units stay at the current level for rework.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -478,11 +535,11 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                   </div>
                 </div>
 
-                {/* Per-Component Progression Table on Each Stage */}
+                {/* End Product Status Table on Each Stage */}
                 <div className="mt-2.5 pt-2 border-t border-slate-200/60 overflow-x-auto">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                     <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">
-                      Component Status at Level {stage.level_number} ({(stage.inspected_items || components).length} rows)
+                      End Product Status at Level {stage.level_number}
                     </span>
                     {stage.inspector_name && (
                       <span className="text-[10px] text-slate-600 font-medium bg-slate-100 px-1.5 py-0.2 rounded border border-slate-200">
@@ -496,7 +553,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                     <thead>
                       <tr className="text-slate-500 font-medium border-b border-slate-200/70 text-[10px]">
                         <th className="py-1 px-2 w-8 text-center">#</th>
-                        <th className="py-1 pr-2">Product / Component Row</th>
+                        <th className="py-1 pr-2">End Product</th>
                         <th className="py-1 px-2">Type</th>
                         <th className="py-1 px-2 text-center">At Level / Target</th>
                         <th className="py-1 px-2 text-center">Passed Qty</th>
@@ -508,7 +565,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {(stage.inspected_items && stage.inspected_items.length > 0
-                        ? stage.inspected_items
+                        ? stage.inspected_items.filter((it) => it.item_type === 'finished_good')
                         : components
                       ).map((item, idx) => {
                         const cState = item.component_stage_state;
@@ -537,7 +594,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                                     : 'bg-slate-100 text-slate-700 border-slate-200'
                                 }`}
                               >
-                                {item.item_type === 'sub_product' ? 'Sub-Product' : 'Finished Good'}
+                                {item.item_type === 'sub_product' ? 'Sub-Material' : 'End Product'}
                               </span>
                             </td>
                             <td className="py-1.5 px-2 text-center font-medium text-slate-700 whitespace-nowrap">
@@ -643,7 +700,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                     LEVEL {activeStageForQC.level_number}
                   </span>
                   <h3 className="text-sm font-semibold text-slate-900">
-                    Component-Wise Quality Control Verification
+                    End Product Quality Control Verification
                   </h3>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -665,9 +722,9 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
               <div className="flex items-center gap-2">
                 <ClipboardCheck className="h-4 w-4 text-sky-700 shrink-0" />
                 <span>
-                  Inspect each component independently: <strong>Passed</strong> rows proceed directly to{' '}
+                  Inspect End Product units at <strong>Level {activeStageForQC.level_number}</strong>: <strong>Passed</strong> units proceed directly to{' '}
                   <strong>{activeStageForQC.level_number < 5 ? `Level ${activeStageForQC.level_number + 1}` : 'Final Completion'}</strong>,
-                  while <strong>Rework / Rejected</strong> rows stay at <strong>Level {activeStageForQC.level_number}</strong>.
+                  while <strong>Rework / Rejected</strong> units stay at <strong>Level {activeStageForQC.level_number}</strong>.
                 </span>
               </div>
               {Number(activeStageForQC.held_below_count || 0) > 0 && (
@@ -685,7 +742,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                     <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
                       <tr>
                         <th className="py-2 px-2 w-8 text-center">#</th>
-                        <th className="py-2 px-3">Product / Component Row</th>
+                        <th className="py-2 px-3">End Product</th>
                         <th className="py-2 px-2 text-center">Type</th>
                         <th className="py-2 px-2 text-center">Target Qty</th>
                         <th className="py-2 px-2 text-center w-20">Passed Qty</th>
@@ -726,7 +783,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                                     : 'bg-indigo-50 text-indigo-700 border-indigo-200'
                                 }`}
                               >
-                                {isFinishedGood ? 'Finished Good' : 'Sub-Product'}
+                                {isFinishedGood ? 'End Product' : 'Sub-Material'}
                               </span>
                             </td>
                             <td className="py-2 px-2 text-center font-medium text-slate-700 whitespace-nowrap">
@@ -895,7 +952,7 @@ export default function WorkOrderDetailView({ currentUser, workOrderId, onBack, 
                     className="h-8 px-4 bg-slate-900 text-white rounded-md font-medium text-xs hover:bg-slate-800 flex items-center gap-1.5 shadow-xs cursor-pointer"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>{submittingQC ? 'Saving Verification...' : 'Confirm Component QC'}</span>
+                    <span>{submittingQC ? 'Saving Verification...' : 'Confirm End Product QC'}</span>
                   </button>
                 </div>
               </div>

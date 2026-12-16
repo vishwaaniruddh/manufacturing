@@ -1,5 +1,5 @@
 // client/src/views/PurchaseOrderDetailView.jsx
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { api } from '../services/api';
 import {
   ArrowLeft,
@@ -16,12 +16,20 @@ import {
   Receipt,
   RefreshCw,
   ArrowRight,
-  AlertCircle
+  AlertCircle,
+  Layers
 } from 'lucide-react';
 import { hasPermission } from '../utils/rbac';
 import Pagination, { usePagination } from '../components/Pagination';
 import { exportToCsv } from '../utils/exportCsv';
 import { MediaUploader, MediaGallery } from '../components/MediaUploader';
+import AdjacentSubMaterialsPanel, {
+  computeSubMaterialSummary,
+  buildItemSubMaterials,
+  rescaleItemSubMaterials,
+  SubMaterialsToggleButton,
+  CombinedSubMaterialsStrip
+} from '../components/AdjacentSubMaterialsPanel';
 
 const DEFAULT_PAYMENT_TERMS = '50% Advance on PO confirmation, 50% upon Level 5 QC & Dispatch';
 
@@ -35,16 +43,21 @@ function getDefaultDeadline() {
   return d.toISOString().split('T')[0];
 }
 
-function mapQuoteItemsToPOItems(items = []) {
+function mapQuoteItemsToPOItems(items = [], productsList = []) {
   if (!Array.isArray(items) || items.length === 0) {
-    return [{ product_id: '', quantity: 1, unit_price: 0, tax_percent: 18 }];
+    return [{ product_id: '', quantity: 1, unit_price: 0, tax_percent: 18, sub_materials: [] }];
   }
-  return items.map((it) => ({
-    product_id: String(it.product_id),
-    quantity: Number(it.quantity),
-    unit_price: Number(it.unit_price),
-    tax_percent: Number(it.tax_percent ?? 18)
-  }));
+  return items.map((it) => {
+    const prod = productsList.find((p) => String(p.id) === String(it.product_id));
+    const qty = Number(it.quantity);
+    return {
+      product_id: String(it.product_id),
+      quantity: qty,
+      unit_price: Number(it.unit_price),
+      tax_percent: Number(it.tax_percent ?? 18),
+      sub_materials: buildItemSubMaterials(prod, qty, it.sub_materials, productsList)
+    };
+  });
 }
 
 export default function PurchaseOrderDetailView({
@@ -76,6 +89,18 @@ export default function PurchaseOrderDetailView({
   const [statusMsg, setStatusMsg] = useState('');
   const [touched, setTouched] = useState({});
   const [mediaFiles, setMediaFiles] = useState([]);
+  const [showSubMaterials, setShowSubMaterials] = useState(true);
+  const [collapsedSubRows, setCollapsedSubRows] = useState({});
+  const [stockOverrides, setStockOverrides] = useState({});
+  const productsRef = useRef([]);
+
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+
+  const toggleRowSubMaterials = (rowKey) => {
+    setCollapsedSubRows((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  };
 
   const viewItemsPagination = usePagination(purchaseOrder?.items || [], 10);
 
@@ -87,10 +112,10 @@ export default function PurchaseOrderDetailView({
     payment_terms: DEFAULT_PAYMENT_TERMS,
     status: 'received',
     notes: '',
-    items: [{ product_id: '', quantity: 1, unit_price: 0, tax_percent: 18 }]
+    items: [{ product_id: '', quantity: 1, unit_price: 0, tax_percent: 18, sub_materials: [] }]
   });
 
-  const applyQuoteItems = useCallback(async (quotationId) => {
+  const applyQuoteItems = useCallback(async (quotationId, productsOverride = null) => {
     if (!quotationId) {
       setSelectedQuoteDetails(null);
       return;
@@ -101,10 +126,11 @@ export default function PurchaseOrderDetailView({
       const qData = qRes.data || null;
       setSelectedQuoteDetails(qData);
       if (qData?.items) {
+        const prods = productsOverride || productsRef.current;
         setFormData((prev) => ({
           ...prev,
           quotation_id: String(quotationId),
-          items: mapQuoteItemsToPOItems(qData.items)
+          items: mapQuoteItemsToPOItems(qData.items, prods)
         }));
       }
     } catch (err) {
@@ -119,6 +145,7 @@ export default function PurchaseOrderDetailView({
     setErrorMsg('');
     setTouched({});
     setMediaFiles([]);
+    setStockOverrides({});
     try {
       const promises = [api.getProducts()];
       if (isCreate) {
@@ -128,7 +155,9 @@ export default function PurchaseOrderDetailView({
       }
 
       const results = await Promise.all(promises);
-      setProducts(results[0].data || []);
+      const loadedProducts = results[0].data || [];
+      productsRef.current = loadedProducts;
+      setProducts(loadedProducts);
 
       if (isCreate) {
         const allQuotes = results[1]?.data || [];
@@ -149,11 +178,11 @@ export default function PurchaseOrderDetailView({
           payment_terms: DEFAULT_PAYMENT_TERMS,
           status: 'received',
           notes: '',
-          items: [{ product_id: '', quantity: 1, unit_price: 0, tax_percent: 18 }]
+          items: [{ product_id: '', quantity: 1, unit_price: 0, tax_percent: 18, sub_materials: [] }]
         });
 
         if (initialQuoteId) {
-          await applyQuoteItems(initialQuoteId);
+          await applyQuoteItems(initialQuoteId, loadedProducts);
         } else {
           setSelectedQuoteDetails(null);
         }
@@ -168,7 +197,7 @@ export default function PurchaseOrderDetailView({
           payment_terms: po.payment_terms || DEFAULT_PAYMENT_TERMS,
           status: po.status || 'received',
           notes: po.notes || '',
-          items: mapQuoteItemsToPOItems(po.items || [])
+          items: mapQuoteItemsToPOItems(po.items || [], loadedProducts)
         });
       }
     } catch (err) {
@@ -194,7 +223,7 @@ export default function PurchaseOrderDetailView({
   const addItem = () => {
     setFormData((prev) => ({
       ...prev,
-      items: [...prev.items, { product_id: '', quantity: 1, unit_price: 0, tax_percent: 18 }]
+      items: [...prev.items, { product_id: '', quantity: 1, unit_price: 0, tax_percent: 18, sub_materials: [] }]
     }));
   };
 
@@ -215,12 +244,54 @@ export default function PurchaseOrderDetailView({
           const prod = products.find((p) => String(p.id) === String(val));
           if (prod) {
             next.unit_price = Number(prod.unit_price);
+            next.sub_materials = buildItemSubMaterials(prod, next.quantity, null, products);
+          } else {
+            next.sub_materials = [];
           }
+        } else if (field === 'quantity') {
+          next.sub_materials = rescaleItemSubMaterials(item.sub_materials, val);
         }
         return next;
       });
       return { ...prev, items: updated };
     });
+  };
+
+  const updateItemSubMaterial = (idx, subProductId, patch) => {
+    setFormData((prev) => ({
+      ...prev,
+      items: prev.items.map((item, i) => {
+        if (i !== idx) return item;
+        const existingSubs = item.sub_materials || [];
+        return {
+          ...item,
+          sub_materials: existingSubs.map((s) =>
+            Number(s.sub_product_id) === Number(subProductId) ? { ...s, ...patch } : s
+          )
+        };
+      })
+    }));
+  };
+
+  const resetItemSubMaterials = (idx) => {
+    setFormData((prev) => ({
+      ...prev,
+      items: prev.items.map((item, i) => {
+        if (i !== idx) return item;
+        const prod = products.find((p) => String(p.id) === String(item.product_id));
+        return {
+          ...item,
+          sub_materials: buildItemSubMaterials(prod, item.quantity, null, products)
+        };
+      })
+    }));
+  };
+
+  const handleUpdateSubStock = (subProductId, nextVal) => {
+    setStockOverrides((prev) => ({
+      ...prev,
+      [Number(subProductId)]: nextVal
+    }));
   };
 
   const subtotal = formData.items.reduce(
@@ -232,6 +303,21 @@ export default function PurchaseOrderDetailView({
     return acc + lineSub * (Number(it.tax_percent ?? 18) / 100);
   }, 0);
   const grandTotal = subtotal + taxAmount;
+
+  // End Products list for PO selection (finished goods only)
+  const endProducts = useMemo(
+    () =>
+      products
+        .filter((p) => p.product_type !== 'sub_assembly')
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''))),
+    [products]
+  );
+
+  // Live Sub-Materials & Raw Materials requirement calculation for selected End Product(s)
+  const subMaterialBreakdown = useMemo(() => {
+    const activeItems = isFormMode ? formData.items : purchaseOrder?.items || [];
+    return computeSubMaterialSummary(activeItems, products, isFormMode ? stockOverrides : {});
+  }, [isFormMode, formData.items, purchaseOrder, products, stockOverrides]);
 
   const markTouched = (field) => {
     setTouched((prev) => ({ ...prev, [field]: true }));
@@ -293,8 +379,21 @@ export default function PurchaseOrderDetailView({
           product_id: Number(it.product_id),
           quantity: Number(it.quantity),
           unit_price: Number(it.unit_price),
-          tax_percent: Number(it.tax_percent ?? 18)
-        }))
+          tax_percent: Number(it.tax_percent ?? 18),
+          sub_materials: (it.sub_materials || []).map((s) => ({
+            sub_product_id: Number(s.sub_product_id),
+            quantity_per_unit: Number(s.quantity_per_unit || 0),
+            total_required: Number(s.total_required || 0),
+            unit_price: Number(s.unit_price || 0),
+            notes: s.notes || ''
+          }))
+        })),
+        stock_updates: Object.entries(stockOverrides)
+          .filter(([, val]) => val !== '' && val !== null && val !== undefined && !Number.isNaN(Number(val)))
+          .map(([subId, val]) => ({
+            sub_product_id: Number(subId),
+            current_stock: Math.max(0, Number(val))
+          }))
       };
 
       if (isCreate) {
@@ -768,19 +867,19 @@ export default function PurchaseOrderDetailView({
           </div>
         </div>
 
-        {/* Section 2: Purchase Order Line Items */}
+        {/* Section 2: Purchase Order Line Items with Adjacent Required Sub-Materials */}
         <div className="bg-white rounded-lg border border-slate-200/90 shadow-xs overflow-hidden">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3 border-b border-slate-200/80 bg-slate-50/50">
             <div>
               <h2 id="po-items-heading" className="text-xs font-semibold text-slate-900">
-                Purchase Order Line Items
+                Purchase Order Line Items &amp; Required Sub-Materials
               </h2>
               <p className="text-[11px] text-slate-500">
                 {loadingQuoteItems
                   ? 'Loading line items from selected quotation...'
                   : isFormMode
-                  ? 'Add products, adjust quantities, unit rates, and applicable GST %.'
-                  : `${purchaseOrder.items?.length || 0} line item(s) in this purchase order.`}
+                  ? 'Select End Product(s) on the left — required sub-materials, quantities, stock, and prices update live alongside each product.'
+                  : `${purchaseOrder.items?.length || 0} end product line item(s) with required sub-materials shown adjacent to each product.`}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -817,13 +916,18 @@ export default function PurchaseOrderDetailView({
                   Load Quote Items
                 </button>
               )}
+              <SubMaterialsToggleButton
+                show={showSubMaterials}
+                onToggle={() => setShowSubMaterials((v) => !v)}
+                count={subMaterialBreakdown.rows.length}
+              />
               {isFormMode && (
                 <button
                   type="button"
                   onClick={addItem}
                   className="h-8 px-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 rounded-md text-xs font-medium inline-flex items-center gap-1 shadow-xs"
                 >
-                  <Plus className="h-3.5 w-3.5" /> Add Product
+                  <Plus className="h-3.5 w-3.5" /> Add End Product
                 </button>
               )}
             </div>
@@ -835,146 +939,369 @@ export default function PurchaseOrderDetailView({
             </div>
           )}
 
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby="po-items-heading"
-            className="overflow-x-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
-          >
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50/80 text-slate-600 font-semibold border-b border-slate-200/80 sticky top-0 z-10">
-                <tr>
-                  <th scope="col" className="px-3 py-2.5 w-10 text-center">#</th>
-                  <th scope="col" className="px-4 py-2.5">Product {isFormMode && '*'}</th>
-                  <th scope="col" className="px-3 py-2.5 w-28 text-center">Qty {isFormMode && '*'}</th>
-                  <th scope="col" className="px-3 py-2.5 w-36 text-right">Unit Rate (₹) {isFormMode && '*'}</th>
-                  <th scope="col" className="px-3 py-2.5 w-24 text-center">Tax (%)</th>
-                  <th scope="col" className="px-4 py-2.5 w-36 text-right">Line Total (inc. Tax)</th>
-                  {isFormMode && <th scope="col" className="px-3 py-2.5 w-14 text-center">Action</th>}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
+          {showSubMaterials ? (
+            <>
+              {/* Column Band Header (Desktop & Tablet) */}
+              <div className="hidden md:grid md:grid-cols-12 bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-semibold text-slate-600">
+                <div className="md:col-span-5 px-4 py-2">
+                  End Product, Qty &amp; Pricing {isFormMode && '*'}
+                </div>
+                <div className="md:col-span-7 px-4 py-2 md:border-l border-slate-200/80 flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-indigo-900">
+                    <Layers className="h-3.5 w-3.5 text-indigo-600" />
+                    Required Sub-Materials (1, 2, 3...) — Qty, Stock &amp; Price
+                  </span>
+                  <span className="text-[10px] font-normal text-slate-500">Adjacent to each End Product</span>
+                </div>
+              </div>
+
+              {/* Adjacent Line Item Rows */}
+              <div className="divide-y divide-slate-200">
                 {isFormMode
                   ? formData.items.map((item, idx) => {
                       const lineSub = Number(item.quantity || 0) * Number(item.unit_price || 0);
                       const lineIncTax = lineSub * (1 + Number(item.tax_percent ?? 18) / 100);
+                      const selectedProd = products.find((p) => String(p.id) === String(item.product_id));
+                      const selectableProducts =
+                        selectedProd && selectedProd.product_type === 'sub_assembly'
+                          ? [...endProducts, selectedProd]
+                          : endProducts;
+                      const rowKey = `form-${idx}`;
+
                       return (
-                        <tr key={idx} className="hover:bg-slate-50/50">
-                          <td className="px-3 py-2.5 text-center font-mono text-[11px] text-slate-400">
-                            {idx + 1}
-                          </td>
-                          <td className="px-4 py-2.5 min-w-[220px]">
-                            <label htmlFor={`po-item-product-${idx}`} className="sr-only">
-                              Product for row {idx + 1}
-                            </label>
-                            <select
-                              id={`po-item-product-${idx}`}
-                              name={`items[${idx}][product_id]`}
-                              required
-                              value={item.product_id}
-                              onChange={(e) => updateItem(idx, 'product_id', e.target.value)}
-                              className="w-full p-2 border border-slate-200 rounded-md text-xs bg-white"
-                            >
-                              <option value="">-- Select Product --</option>
-                              {products.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.sku} - {p.name}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <label htmlFor={`po-item-qty-${idx}`} className="sr-only">
-                              Quantity for row {idx + 1}
-                            </label>
-                            <input
-                              id={`po-item-qty-${idx}`}
-                              name={`items[${idx}][quantity]`}
-                              type="number"
-                              min="1"
-                              step="any"
-                              required
-                              value={item.quantity}
-                              onChange={(e) => updateItem(idx, 'quantity', e.target.value)}
-                              className="w-full p-2 border border-slate-200 rounded-md text-xs text-center"
+                        <div key={idx} className="grid grid-cols-1 md:grid-cols-12 hover:bg-slate-50/40">
+                          {/* LEFT: End Product + Qty / Rate / Tax / Line Total */}
+                          <div className="md:col-span-5 p-3.5 space-y-2.5">
+                            <div className="flex items-start gap-2">
+                              <span className="mt-1.5 inline-flex items-center justify-center w-6 h-6 rounded-md bg-slate-900 text-white font-mono text-[11px] font-semibold shrink-0">
+                                {idx + 1}
+                              </span>
+                              <div className="flex-1 min-w-0">
+                                <label htmlFor={`po-item-product-${idx}`} className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                                  End Product <span className="text-rose-600" aria-hidden="true">*</span>
+                                </label>
+                                <select
+                                  id={`po-item-product-${idx}`}
+                                  name={`items[${idx}][product_id]`}
+                                  required
+                                  value={item.product_id}
+                                  onChange={(e) => updateItem(idx, 'product_id', e.target.value)}
+                                  className="w-full p-2 border border-slate-200 rounded-md text-xs bg-white font-medium text-slate-900 focus:ring-1 focus:ring-slate-900"
+                                >
+                                  <option value="">-- Select End Product --</option>
+                                  {selectableProducts.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.sku} - {p.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              {formData.items.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => removeItem(idx)}
+                                  title="Remove line item"
+                                  aria-label={`Remove line item ${idx + 1}`}
+                                  className="mt-5 p-1.5 text-slate-400 hover:text-rose-600 rounded hover:bg-rose-50 shrink-0"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-2 xl:grid-cols-4 gap-2 pl-8">
+                              <div>
+                                <label htmlFor={`po-item-qty-${idx}`} className="block text-[10px] font-medium text-slate-500 mb-0.5">
+                                  Qty *
+                                </label>
+                                <input
+                                  id={`po-item-qty-${idx}`}
+                                  name={`items[${idx}][quantity]`}
+                                  type="number"
+                                  min="1"
+                                  step="any"
+                                  required
+                                  value={item.quantity}
+                                  onChange={(e) => updateItem(idx, 'quantity', e.target.value)}
+                                  className="w-full p-1.5 border border-slate-200 rounded-md text-xs text-center font-semibold bg-white"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor={`po-item-rate-${idx}`} className="block text-[10px] font-medium text-slate-500 mb-0.5">
+                                  Unit Rate (₹) *
+                                </label>
+                                <input
+                                  id={`po-item-rate-${idx}`}
+                                  name={`items[${idx}][unit_price]`}
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  required
+                                  value={item.unit_price}
+                                  onChange={(e) => updateItem(idx, 'unit_price', e.target.value)}
+                                  className="w-full p-1.5 border border-slate-200 rounded-md text-xs text-right font-medium bg-white"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor={`po-item-tax-${idx}`} className="block text-[10px] font-medium text-slate-500 mb-0.5">
+                                  Tax (%)
+                                </label>
+                                <input
+                                  id={`po-item-tax-${idx}`}
+                                  name={`items[${idx}][tax_percent]`}
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  value={item.tax_percent}
+                                  onChange={(e) => updateItem(idx, 'tax_percent', e.target.value)}
+                                  className="w-full p-1.5 border border-slate-200 rounded-md text-xs text-center bg-white"
+                                />
+                              </div>
+                              <div>
+                                <span className="block text-[10px] font-medium text-slate-500 mb-0.5 text-right">
+                                  Line Total
+                                </span>
+                                <div className="p-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs font-bold text-slate-900 text-right whitespace-nowrap">
+                                  ₹{lineIncTax.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* RIGHT: Adjacent Numbered Required Sub-Materials */}
+                          <div className="md:col-span-7 p-3.5 md:border-l border-t md:border-t-0 border-slate-200/80 bg-slate-50/30">
+                            <AdjacentSubMaterialsPanel
+                              product={selectedProd}
+                              products={products}
+                              orderQty={item.quantity}
+                              subMaterials={item.sub_materials}
+                              stockOverrides={stockOverrides}
+                              editable={true}
+                              onUpdateSubMaterial={(subId, patch) => updateItemSubMaterial(idx, subId, patch)}
+                              onUpdateStock={handleUpdateSubStock}
+                              onResetToBom={() => resetItemSubMaterials(idx)}
+                              isCollapsed={Boolean(collapsedSubRows[rowKey])}
+                              onToggleRow={() => toggleRowSubMaterials(rowKey)}
                             />
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <label htmlFor={`po-item-rate-${idx}`} className="sr-only">
-                              Unit rate for row {idx + 1}
-                            </label>
-                            <input
-                              id={`po-item-rate-${idx}`}
-                              name={`items[${idx}][unit_price]`}
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              required
-                              value={item.unit_price}
-                              onChange={(e) => updateItem(idx, 'unit_price', e.target.value)}
-                              className="w-full p-2 border border-slate-200 rounded-md text-xs text-right font-medium"
-                            />
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <label htmlFor={`po-item-tax-${idx}`} className="sr-only">
-                              Tax percentage for row {idx + 1}
-                            </label>
-                            <input
-                              id={`po-item-tax-${idx}`}
-                              name={`items[${idx}][tax_percent]`}
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={item.tax_percent}
-                              onChange={(e) => updateItem(idx, 'tax_percent', e.target.value)}
-                              className="w-full p-2 border border-slate-200 rounded-md text-xs text-center"
-                            />
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-semibold text-slate-900 whitespace-nowrap">
-                            ₹{lineIncTax.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                          </td>
-                          <td className="px-3 py-2.5 text-center">
-                            {formData.items.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => removeItem(idx)}
-                                title="Remove line item"
-                                aria-label={`Remove line item ${idx + 1}`}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 rounded hover:bg-rose-50"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
+                          </div>
+                        </div>
                       );
                     })
-                  : viewItemsPagination.paginatedItems.map((it, idx) => (
-                      <tr key={it.id || idx}>
-                        <td className="px-3 py-2.5 text-center font-mono text-[11px] text-slate-400">
-                          {viewItemsPagination.startIndex + idx + 1}
-                        </td>
-                        <td className="px-4 py-2.5">
-                          <p className="font-medium text-slate-900">{it.product_name}</p>
-                          {it.product_sku && (
-                            <span className="text-[10px] font-mono text-slate-400">{it.product_sku}</span>
-                          )}
-                        </td>
-                        <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                          {it.quantity} {it.uom}
-                        </td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                          ₹{Number(it.unit_price).toLocaleString()}
-                        </td>
-                        <td className="px-3 py-2.5 text-center">{Number(it.tax_percent ?? 18)}%</td>
-                        <td className="px-4 py-2.5 text-right font-bold text-slate-900 whitespace-nowrap">
-                          ₹{Number(it.total_price).toLocaleString()}
-                        </td>
-                      </tr>
-                    ))}
-              </tbody>
-            </table>
-          </div>
+                  : viewItemsPagination.paginatedItems.map((it, idx) => {
+                      const selectedProd = products.find((p) => String(p.id) === String(it.product_id));
+                      const rowKey = `view-${it.id || idx}`;
+                      return (
+                        <div key={it.id || idx} className="grid grid-cols-1 md:grid-cols-12 hover:bg-slate-50/40">
+                          <div className="md:col-span-5 p-3.5 space-y-2.5">
+                            <div className="flex items-start gap-2">
+                              <span className="mt-0.5 inline-flex items-center justify-center w-6 h-6 rounded-md bg-slate-900 text-white font-mono text-[11px] font-semibold shrink-0">
+                                {viewItemsPagination.startIndex + idx + 1}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="font-semibold text-xs text-slate-900">{it.product_name}</p>
+                                {it.product_sku && (
+                                  <span className="text-[10px] font-mono text-slate-500">{it.product_sku}</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 xl:grid-cols-4 gap-2 pl-8 text-xs">
+                              <div className="bg-slate-50 border border-slate-200 rounded-md px-2 py-1.5 text-center">
+                                <span className="block text-[9px] uppercase text-slate-400 font-semibold">Qty</span>
+                                <span className="font-semibold text-slate-900">{it.quantity} {it.uom}</span>
+                              </div>
+                              <div className="bg-slate-50 border border-slate-200 rounded-md px-2 py-1.5 text-right">
+                                <span className="block text-[9px] uppercase text-slate-400 font-semibold">Rate</span>
+                                <span className="font-medium text-slate-800">₹{Number(it.unit_price).toLocaleString()}</span>
+                              </div>
+                              <div className="bg-slate-50 border border-slate-200 rounded-md px-2 py-1.5 text-center">
+                                <span className="block text-[9px] uppercase text-slate-400 font-semibold">Tax</span>
+                                <span className="font-medium text-slate-700">{Number(it.tax_percent ?? 18)}%</span>
+                              </div>
+                              <div className="bg-slate-50 border border-slate-200 rounded-md px-2 py-1.5 text-right">
+                                <span className="block text-[9px] uppercase text-slate-400 font-semibold">Total</span>
+                                <span className="font-bold text-slate-900">₹{Number(it.total_price).toLocaleString()}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="md:col-span-7 p-3.5 md:border-l border-t md:border-t-0 border-slate-200/80 bg-slate-50/30">
+                            <AdjacentSubMaterialsPanel
+                              product={selectedProd}
+                              products={products}
+                              orderQty={it.quantity}
+                              subMaterials={it.sub_materials}
+                              isCollapsed={Boolean(collapsedSubRows[rowKey])}
+                              onToggleRow={() => toggleRowSubMaterials(rowKey)}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+              </div>
+            </>
+          ) : (
+            /* Compact Product-Only Table when Sub-Materials are hidden */
+            <div
+              tabIndex={0}
+              role="region"
+              aria-labelledby="po-items-heading"
+              className="overflow-x-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+            >
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50/80 text-slate-600 font-semibold border-b border-slate-200/80">
+                  <tr>
+                    <th scope="col" className="px-3 py-2.5 w-10 text-center">#</th>
+                    <th scope="col" className="px-4 py-2.5">End Product {isFormMode && '*'}</th>
+                    <th scope="col" className="px-3 py-2.5 w-28 text-center">Qty {isFormMode && '*'}</th>
+                    <th scope="col" className="px-3 py-2.5 w-36 text-right">Unit Rate (₹) {isFormMode && '*'}</th>
+                    <th scope="col" className="px-3 py-2.5 w-24 text-center">Tax (%)</th>
+                    <th scope="col" className="px-4 py-2.5 w-36 text-right">Line Total (inc. Tax)</th>
+                    {isFormMode && <th scope="col" className="px-3 py-2.5 w-14 text-center">Action</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {isFormMode
+                    ? formData.items.map((item, idx) => {
+                        const lineSub = Number(item.quantity || 0) * Number(item.unit_price || 0);
+                        const lineIncTax = lineSub * (1 + Number(item.tax_percent ?? 18) / 100);
+                        const selectedProd = products.find((p) => String(p.id) === String(item.product_id));
+                        const selectableProducts =
+                          selectedProd && selectedProd.product_type === 'sub_assembly'
+                            ? [...endProducts, selectedProd]
+                            : endProducts;
+                        const subCount = selectedProd?.sub_assemblies?.length || 0;
+
+                        return (
+                          <tr key={idx} className="hover:bg-slate-50/50">
+                            <td className="px-3 py-2.5 text-center font-mono text-[11px] text-slate-400">{idx + 1}</td>
+                            <td className="px-4 py-2.5 min-w-[240px]">
+                              <select
+                                id={`po-item-product-${idx}`}
+                                name={`items[${idx}][product_id]`}
+                                required
+                                value={item.product_id}
+                                onChange={(e) => updateItem(idx, 'product_id', e.target.value)}
+                                className="w-full p-2 border border-slate-200 rounded-md text-xs bg-white"
+                              >
+                                <option value="">-- Select End Product --</option>
+                                {selectableProducts.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.sku} - {p.name}
+                                  </option>
+                                ))}
+                              </select>
+                              {subCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowSubMaterials(true)}
+                                  className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-indigo-700 hover:underline"
+                                >
+                                  <Layers className="h-2.5 w-2.5" /> {subCount} Sub-Material{subCount === 1 ? '' : 's'} (Show)
+                                </button>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <input
+                                id={`po-item-qty-${idx}`}
+                                name={`items[${idx}][quantity]`}
+                                type="number"
+                                min="1"
+                                step="any"
+                                required
+                                value={item.quantity}
+                                onChange={(e) => updateItem(idx, 'quantity', e.target.value)}
+                                className="w-full p-2 border border-slate-200 rounded-md text-xs text-center"
+                              />
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <input
+                                id={`po-item-rate-${idx}`}
+                                name={`items[${idx}][unit_price]`}
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                required
+                                value={item.unit_price}
+                                onChange={(e) => updateItem(idx, 'unit_price', e.target.value)}
+                                className="w-full p-2 border border-slate-200 rounded-md text-xs text-right font-medium"
+                              />
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <input
+                                id={`po-item-tax-${idx}`}
+                                name={`items[${idx}][tax_percent]`}
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={item.tax_percent}
+                                onChange={(e) => updateItem(idx, 'tax_percent', e.target.value)}
+                                className="w-full p-2 border border-slate-200 rounded-md text-xs text-center"
+                              />
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-semibold text-slate-900 whitespace-nowrap">
+                              ₹{lineIncTax.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                            </td>
+                            <td className="px-3 py-2.5 text-center">
+                              {formData.items.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => removeItem(idx)}
+                                  title="Remove line item"
+                                  aria-label={`Remove line item ${idx + 1}`}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded hover:bg-rose-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    : viewItemsPagination.paginatedItems.map((it, idx) => {
+                        const selectedProd = products.find((p) => String(p.id) === String(it.product_id));
+                        const subCount = selectedProd?.sub_assemblies?.length || 0;
+                        return (
+                          <tr key={it.id || idx}>
+                            <td className="px-3 py-2.5 text-center font-mono text-[11px] text-slate-400">
+                              {viewItemsPagination.startIndex + idx + 1}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <p className="font-medium text-slate-900">{it.product_name}</p>
+                              <div className="flex items-center gap-2 mt-0.5">
+                                {it.product_sku && <span className="text-[10px] font-mono text-slate-400">{it.product_sku}</span>}
+                                {subCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowSubMaterials(true)}
+                                    className="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-700 hover:underline"
+                                  >
+                                    <Layers className="h-2.5 w-2.5" /> {subCount} Sub-Materials
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-center whitespace-nowrap">{it.quantity} {it.uom}</td>
+                            <td className="px-3 py-2.5 text-right whitespace-nowrap">₹{Number(it.unit_price).toLocaleString()}</td>
+                            <td className="px-3 py-2.5 text-center">{Number(it.tax_percent ?? 18)}%</td>
+                            <td className="px-4 py-2.5 text-right font-bold text-slate-900 whitespace-nowrap">
+                              ₹{Number(it.total_price).toLocaleString()}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Compact Combined Sub-Materials Summary Strip */}
+          <CombinedSubMaterialsStrip
+            summary={subMaterialBreakdown}
+            label="Combined PO Sub-Materials"
+            showSubMaterials={showSubMaterials}
+          />
+
           {isView && (
             <Pagination
               currentPage={viewItemsPagination.currentPage}

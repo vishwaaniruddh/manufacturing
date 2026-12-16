@@ -56,6 +56,9 @@ export function canAccessTab(user, tabId) {
     case 'inventory_raw_materials':
       return hasPermission(user, 'inventory') || hasPermission(user, 'manufacturing') || hasPermission(user, 'masters');
 
+    case 'production_dashboard':
+      return hasPermission(user, 'manufacturing') || hasPermission(user, 'qc') || hasPermission(user, 'inventory');
+
     case 'manufacturing':
     case 'work_order_detail':
       return hasPermission(user, 'manufacturing');
@@ -114,6 +117,7 @@ export function getFirstAllowedTab(user) {
     'accounting_advances',
     'accounting_customers',
     'mrp',
+    'production_dashboard',
     'manufacturing',
     'qc',
     'dispatch',

@@ -129,12 +129,12 @@ class QualityController {
 
             WorkOrderStageTracker::ensureSeeded($this->db, $woId, $wo);
 
-            // Load current per-component unit pools queued at this level
+            // Load End Product unit pool queued at this level (5-level check tracks End Product)
             $lvlStmt = $this->db->prepare("
                 SELECT wocs.*, woc.product_id, woc.item_type, woc.target_quantity as wo_target_qty
                 FROM work_order_component_stages wocs
                 JOIN work_order_components woc ON wocs.component_id = woc.id
-                WHERE wocs.work_order_id = ? AND wocs.level_number = ?
+                WHERE wocs.work_order_id = ? AND wocs.level_number = ? AND woc.item_type = 'finished_good'
                 ORDER BY woc.id ASC
             ");
             $lvlStmt->execute([$woId, $levelNumber]);

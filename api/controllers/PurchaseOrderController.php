@@ -1,5 +1,6 @@
 <?php
 // api/controllers/PurchaseOrderController.php
+require_once dirname(__DIR__) . '/helpers/item_sub_materials.php';
 
 class PurchaseOrderController {
     private $db;
@@ -8,6 +9,7 @@ class PurchaseOrderController {
     public function __construct($pdo) {
         $this->db = $pdo;
         $this->ensureSchema();
+        ItemSubMaterialsHelper::ensureSchema($this->db);
     }
 
     private function ensureSchema() {
@@ -62,7 +64,11 @@ class PurchaseOrderController {
                 'quantity' => round($qty, 2),
                 'unit_price' => round($rate, 2),
                 'tax_percent' => round($taxPct, 2),
-                'total_price' => round($lineTotal, 2)
+                'total_price' => round($lineTotal, 2),
+                'quote_item_id' => intval($item['quote_item_id'] ?? 0),
+                'sub_materials' => (isset($item['sub_materials']) && is_array($item['sub_materials']))
+                    ? ItemSubMaterialsHelper::normalizeSubMaterials($item['sub_materials'], $qty)
+                    : null
             ];
         }
 
@@ -91,6 +97,13 @@ class PurchaseOrderController {
                 $item['tax_percent'],
                 $item['total_price']
             ]);
+            $poItemId = intval($this->db->lastInsertId());
+
+            if (isset($item['sub_materials']) && is_array($item['sub_materials'])) {
+                ItemSubMaterialsHelper::saveForItem($this->db, 'purchase_order_item_sub_materials', 'po_item_id', $poItemId, $item['sub_materials']);
+            } elseif (!empty($item['quote_item_id'])) {
+                ItemSubMaterialsHelper::copyQuoteItemSubs($this->db, $item['quote_item_id'], $poItemId);
+            }
         }
     }
 
@@ -175,6 +188,7 @@ class PurchaseOrderController {
         ");
         $iStmt->execute([$id]);
         $order['items'] = $iStmt->fetchAll();
+        ItemSubMaterialsHelper::attachToItems($this->db, 'purchase_order_item_sub_materials', 'po_item_id', $order['items']);
 
         // Fallback calculation if subtotal/tax_amount are empty on legacy rows
         if (floatval($order['subtotal'] ?? 0) <= 0 && !empty($order['items'])) {
@@ -239,7 +253,7 @@ class PurchaseOrderController {
 
         $rawItems = (!empty($b['items']) && is_array($b['items'])) ? $b['items'] : null;
         if ($rawItems === null) {
-            $qiStmt = $this->db->prepare("SELECT product_id, quantity, unit_price, tax_percent FROM quotation_items WHERE quotation_id = ? ORDER BY id ASC");
+            $qiStmt = $this->db->prepare("SELECT id AS quote_item_id, product_id, quantity, unit_price, tax_percent FROM quotation_items WHERE quotation_id = ? ORDER BY id ASC");
             $qiStmt->execute([$quotation['id']]);
             $rawItems = $qiStmt->fetchAll();
         }
@@ -277,6 +291,10 @@ class PurchaseOrderController {
 
             $this->insertOrderItems($poId, $calc['items']);
 
+            if (!empty($b['stock_updates'])) {
+                ItemSubMaterialsHelper::applyStockUpdates($this->db, $b['stock_updates'], 'purchase_orders', $poNumber);
+            }
+
             $this->db->commit();
             Audit::log(
                 $this->db,
@@ -293,7 +311,9 @@ class PurchaseOrderController {
                 "total_amount" => $calc['total_amount']
             ], 201);
         } catch (Exception $e) {
-            $this->db->rollBack();
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
             Response::error("Failed to create PO: " . $e->getMessage());
         }
     }
@@ -345,6 +365,10 @@ class PurchaseOrderController {
                 $this->insertOrderItems($id, $calc['items']);
             }
 
+            if (!empty($b['stock_updates'])) {
+                ItemSubMaterialsHelper::applyStockUpdates($this->db, $b['stock_updates'], 'purchase_orders', $existing['po_number']);
+            }
+
             $stmt = $this->db->prepare("
                 UPDATE purchase_orders
                 SET customer_po_reference = ?, po_date = ?, delivery_deadline = ?,
@@ -381,7 +405,9 @@ class PurchaseOrderController {
                 "total_amount" => $totalAmount
             ]);
         } catch (Exception $e) {
-            $this->db->rollBack();
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
             Response::error("Failed to update purchase order: " . $e->getMessage());
         }
     }

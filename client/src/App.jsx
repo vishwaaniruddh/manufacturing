@@ -13,6 +13,7 @@ import PurchaseOrdersView from './views/PurchaseOrdersView';
 import PurchaseOrderDetailView from './views/PurchaseOrderDetailView';
 import PaymentsView from './views/PaymentsView';
 import ManufacturingView from './views/ManufacturingView';
+import ProductionDashboardView from './views/ProductionDashboardView';
 import WorkOrderDetailView from './views/WorkOrderDetailView';
 import QualityControlView from './views/QualityControlView';
 import DispatchView from './views/DispatchView';
@@ -41,6 +42,7 @@ const TAB_TO_ROUTE = {
   accounting_advances: 'accounting/advances',
   accounting_customers: 'accounting/customers',
   mrp: 'inventory-mrp',
+  production_dashboard: 'production/dashboard',
   manufacturing: 'manufacturing',
   work_order_detail: 'manufacturing/wo',
   qc: 'quality-control',
@@ -80,6 +82,8 @@ const ROUTE_TO_TAB = {
   'accounting/customers': 'accounting_customers',
   'inventory-mrp': 'mrp',
   'mrp': 'mrp',
+  'production/dashboard': 'production_dashboard',
+  'production-dashboard': 'production_dashboard',
   'manufacturing': 'manufacturing',
   'quality-control': 'qc',
   'qc': 'qc',
@@ -283,6 +287,7 @@ export default function App() {
       accounting_advances: 'Advances, Refunds & Excess Credits',
       accounting_customers: 'Customer Financial Accounts',
       mrp: 'BOM Inventory & Requisitions',
+      production_dashboard: 'Production Command Dashboard',
       manufacturing: '5-Level Manufacturing',
       work_order_detail: 'Work Order Details',
       qc: 'Quality Control Gates',
@@ -618,6 +623,15 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'production_dashboard' && canAccessTab(currentUser, 'production_dashboard') && (
+            <ProductionDashboardView
+              currentUser={currentUser}
+              onNavigate={(tab, opts) => navigateTo(tab, opts)}
+              onViewWorkOrder={handleViewWorkOrder}
+              onCheckMaterialsForPO={handleCheckMaterialsForPO}
+            />
+          )}
+
           {(activeTab === 'mrp' || activeTab === 'manufacturing') && canAccessTab(currentUser, activeTab) && (
             <ManufacturingView
               currentUser={currentUser}
@@ -686,7 +700,13 @@ export default function App() {
           )}
 
           {(activeTab === 'inventory_products' || activeTab === 'inventory_raw_materials') &&
-            canAccessTab(currentUser, activeTab) && <InventoryView section={activeTab} />}
+            canAccessTab(currentUser, activeTab) && (
+              <InventoryView
+                section={activeTab}
+                currentUser={currentUser}
+                onRefreshSummary={loadInitialData}
+              />
+            )}
 
         </main>
       </div>

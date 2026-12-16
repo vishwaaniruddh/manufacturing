@@ -112,6 +112,7 @@ export const api = {
   createProduct: (data) => request('masters/products', { method: 'POST', body: JSON.stringify(data) }),
   updateProduct: (id, data) => request(`masters/products/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteProduct: (id) => request(`masters/products/${id}`, { method: 'DELETE' }),
+  addProductStock: (id, quantity) => request('masters/products/add_stock', { method: 'POST', body: JSON.stringify({ id, quantity }) }),
   getRawMaterials: () => request('masters/raw_materials'),
   createRawMaterial: (data) => request('masters/raw_materials', { method: 'POST', body: JSON.stringify(data) }),
   updateRawMaterial: (id, data) => request(`masters/raw_materials/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
@@ -161,10 +162,16 @@ export const api = {
   getPaymentSummary: (poId) => request(`payments/summary/${poId}`),
 
   // Manufacturing & MRP
+  getProductionDashboard: (params = {}) => {
+    const q = new URLSearchParams(
+      Object.fromEntries(Object.entries(params).filter(([, v]) => v !== '' && v !== null && v !== undefined))
+    ).toString();
+    return request(`manufacturing/dashboard${q ? `?${q}` : ''}`);
+  },
   checkMaterials: (data) => request('manufacturing/check_materials', { method: 'POST', body: JSON.stringify(data) }),
   createRequisition: (data) => request('manufacturing/requisitions', { method: 'POST', body: JSON.stringify(data) }),
   getRequisitions: () => request('manufacturing/requisitions'),
-  fulfillRequisition: (id) => request(`manufacturing/requisitions/${id}/fulfill`, { method: 'POST' }),
+  fulfillRequisition: (id, data = {}) => request(`manufacturing/requisitions/${id}/fulfill`, { method: 'POST', body: JSON.stringify(data) }),
   getWorkOrders: () => request('manufacturing/work_orders'),
   getWorkOrder: (id) => request(`manufacturing/work_orders/${id}`),
   startWorkOrder: (data) => request('manufacturing/work_orders', { method: 'POST', body: JSON.stringify(data) }),
