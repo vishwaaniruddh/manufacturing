@@ -1,5 +1,5 @@
 // client/src/views/MastersView.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { api } from '../services/api';
 import { 
   Database, 
@@ -9,10 +9,14 @@ import {
   Boxes, 
   Package, 
   Plus,
-  Download
+  Download,
+  Edit3,
+  Trash2,
+  Search
 } from 'lucide-react';
 import Pagination, { usePagination } from '../components/Pagination';
 import { exportToCsv } from '../utils/exportCsv';
+import CustomerFormModal from '../components/CustomerFormModal';
 
 export default function MastersView() {
   const [activeSubTab, setActiveSubTab] = useState('customers');
@@ -26,7 +30,20 @@ export default function MastersView() {
   const [states, setStates] = useState([]);
   const [cities, setCities] = useState([]);
 
-  const customersPagination = usePagination(customers, 10);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [showCustomerModal, setShowCustomerModal] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState(null);
+
+  const filteredCustomers = useMemo(() => {
+    const q = customerSearch.trim().toLowerCase();
+    if (!q) return customers;
+    return customers.filter((c) =>
+      [c.company_name, c.contact_person, c.email, c.phone, c.gst_number, c.city_name, c.state_name, c.address]
+        .some((v) => v && String(v).toLowerCase().includes(q))
+    );
+  }, [customers, customerSearch]);
+
+  const customersPagination = usePagination(filteredCustomers, 10);
   const rawMaterialsPagination = usePagination(rawMaterials, 10);
   const couriersPagination = usePagination(couriers, 10);
 
@@ -63,6 +80,16 @@ export default function MastersView() {
   useEffect(() => {
     loadData();
   }, []);
+
+  const handleDeleteCustomer = async (cust) => {
+    if (!window.confirm(`Delete customer "${cust.company_name}"?`)) return;
+    try {
+      await api.deleteCustomer(cust.id);
+      loadData();
+    } catch (err) {
+      alert('Failed to delete customer: ' + err.message);
+    }
+  };
 
   const handleAddStock = async (rmId) => {
     if (!stockQty || stockQty <= 0) return;
@@ -125,67 +152,132 @@ export default function MastersView() {
       {/* 1. CUSTOMERS TAB */}
       {activeSubTab === 'customers' && (
         <div className="bg-white rounded-lg border border-slate-200/90 shadow-xs overflow-hidden">
-          <div className="p-2.5 bg-slate-50/80 border-b border-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-between">
-            <span>Customer Accounts ({customers.length})</span>
-            <button
-              type="button"
-              onClick={() =>
-                exportToCsv(
-                  'masters_customers',
-                  [
-                    { header: 'Company', accessor: 'company_name' },
-                    { header: 'Contact Person', accessor: 'contact_person' },
-                    { header: 'Email', accessor: 'email' },
-                    { header: 'Phone', accessor: 'phone' },
-                    { header: 'GST #', accessor: 'gst_number' },
-                    { header: 'Status', accessor: 'status' }
-                  ],
-                  customers
-                )
-              }
-              className="h-7 px-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded text-[11px] font-medium inline-flex items-center gap-1"
-            >
-              <Download className="h-3 w-3" /> Export
-            </button>
+          <div className="p-2.5 bg-slate-50/80 border-b border-slate-200 text-xs font-semibold text-slate-700 flex flex-wrap items-center justify-between gap-2">
+            <span>Customer Accounts ({filteredCustomers.length})</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[200px]">
+                <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  placeholder="Search company, contact, GST..."
+                  value={customerSearch}
+                  onChange={(e) => setCustomerSearch(e.target.value)}
+                  className="h-7 pl-8 pr-2.5 text-xs font-normal border border-slate-200 rounded bg-white focus:ring-1 focus:ring-slate-900"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  exportToCsv(
+                    'masters_customers',
+                    [
+                      { header: 'Company', accessor: 'company_name' },
+                      { header: 'Contact Person', accessor: 'contact_person' },
+                      { header: 'Email', accessor: 'email' },
+                      { header: 'Phone', accessor: 'phone' },
+                      { header: 'GST #', accessor: 'gst_number' },
+                      { header: 'Status', accessor: 'status' }
+                    ],
+                    filteredCustomers
+                  )
+                }
+                className="h-7 px-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded text-[11px] font-medium inline-flex items-center gap-1"
+              >
+                <Download className="h-3 w-3" /> Export
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCustomer(null);
+                  setShowCustomerModal(true);
+                }}
+                className="h-7 px-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded text-[11px] font-medium inline-flex items-center gap-1 shadow-xs"
+              >
+                <Plus className="h-3 w-3" /> Add Customer
+              </button>
+            </div>
           </div>
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50/50 text-slate-600 font-semibold border-b border-slate-200">
-              <tr>
-                <th className="px-3 py-2 w-10 text-center">#</th>
-                <th className="px-3.5 py-2">Company & Contact</th>
-                <th className="px-3.5 py-2">Email & Phone</th>
-                <th className="px-3.5 py-2">GST #</th>
-                <th className="px-3.5 py-2">Location</th>
-                <th className="px-3.5 py-2">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {customersPagination.paginatedItems.map((c, idx) => (
-                <tr key={c.id} className="hover:bg-slate-50/60">
-                  <td className="px-3 py-2 text-center font-mono text-[11px] text-slate-400">
-                    {customersPagination.startIndex + idx + 1}
-                  </td>
-                  <td className="px-3.5 py-2">
-                    <p className="font-semibold text-slate-900">{c.company_name}</p>
-                    <p className="text-[10px] text-slate-400">{c.contact_person}</p>
-                  </td>
-                  <td className="px-3.5 py-2 whitespace-nowrap">
-                    <p className="text-slate-800">{c.email}</p>
-                    <p className="text-[10px] text-slate-400">{c.phone}</p>
-                  </td>
-                  <td className="px-3.5 py-2 font-mono text-[11px]">{c.gst_number || '—'}</td>
-                  <td className="px-3.5 py-2 max-w-xs truncate text-[11px] text-slate-600">
-                    {c.address}, {c.city_name || 'Mumbai'}
-                  </td>
-                  <td className="px-3.5 py-2 whitespace-nowrap">
-                    <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      {c.status}
-                    </span>
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50/50 text-slate-600 font-semibold border-b border-slate-200">
+                <tr>
+                  <th className="px-3 py-2 w-10 text-center">#</th>
+                  <th className="px-3.5 py-2">Company &amp; Contact</th>
+                  <th className="px-3.5 py-2">Email &amp; Phone</th>
+                  <th className="px-3.5 py-2">GST #</th>
+                  <th className="px-3.5 py-2">Location</th>
+                  <th className="px-3.5 py-2">Status</th>
+                  <th className="px-3.5 py-2 text-right">Actions</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {customersPagination.paginatedItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-400">
+                      No customers found. Click <strong>Add Customer</strong> to create one.
+                    </td>
+                  </tr>
+                ) : (
+                  customersPagination.paginatedItems.map((c, idx) => {
+                    const locText = [c.address, c.city_name, c.state_name, c.country_name]
+                      .filter(Boolean)
+                      .join(', ');
+                    return (
+                      <tr key={c.id} className="hover:bg-slate-50/60">
+                        <td className="px-3 py-2 text-center font-mono text-[11px] text-slate-400">
+                          {customersPagination.startIndex + idx + 1}
+                        </td>
+                        <td className="px-3.5 py-2">
+                          <p className="font-semibold text-slate-900">{c.company_name}</p>
+                          <p className="text-[10px] text-slate-400">{c.contact_person}</p>
+                        </td>
+                        <td className="px-3.5 py-2 whitespace-nowrap">
+                          <p className="text-slate-800">{c.email}</p>
+                          <p className="text-[10px] text-slate-400">{c.phone}</p>
+                        </td>
+                        <td className="px-3.5 py-2 font-mono text-[11px]">{c.gst_number || '—'}</td>
+                        <td className="px-3.5 py-2 max-w-xs truncate text-[11px] text-slate-600" title={locText}>
+                          {locText || '—'}
+                        </td>
+                        <td className="px-3.5 py-2 whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border ${
+                              c.status === 'active'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {c.status}
+                          </span>
+                        </td>
+                        <td className="px-3.5 py-2 text-right whitespace-nowrap space-x-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCustomer(c);
+                              setShowCustomerModal(true);
+                            }}
+                            title="Edit customer"
+                            className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-100"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustomer(c)}
+                            title="Delete customer"
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
           <Pagination
             currentPage={customersPagination.currentPage}
             totalPages={customersPagination.totalPages}
@@ -463,6 +555,19 @@ export default function MastersView() {
           </div>
         </div>
       )}
+
+      <CustomerFormModal
+        open={showCustomerModal}
+        customer={editingCustomer}
+        countries={countries}
+        onClose={() => {
+          setShowCustomerModal(false);
+          setEditingCustomer(null);
+        }}
+        onSaved={() => {
+          loadData();
+        }}
+      />
 
     </div>
   );

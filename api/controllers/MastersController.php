@@ -216,31 +216,61 @@ class MastersController {
 
     public function createCustomer() {
         $b = Response::getBody();
-        if (empty($b['company_name']) || empty($b['contact_person']) || empty($b['email']) || empty($b['phone'])) {
+        $companyName = trim((string)($b['company_name'] ?? ''));
+        $contactPerson = trim((string)($b['contact_person'] ?? ''));
+        $email = trim((string)($b['email'] ?? ''));
+        $phone = trim((string)($b['phone'] ?? ''));
+
+        if ($companyName === '' || $contactPerson === '' || $email === '' || $phone === '') {
             Response::error("Company name, contact person, email and phone are required");
         }
+
         $stmt = $this->db->prepare("
             INSERT INTO customers (company_name, contact_person, email, phone, gst_number, address, country_id, state_id, city_id, pincode, status) 
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
         $stmt->execute([
-            $b['company_name'],
-            $b['contact_person'],
-            $b['email'],
-            $b['phone'],
-            $b['gst_number'] ?? null,
-            $b['address'] ?? null,
+            $companyName,
+            $contactPerson,
+            $email,
+            $phone,
+            !empty($b['gst_number']) ? strtoupper(trim((string)$b['gst_number'])) : null,
+            !empty($b['address']) ? trim((string)$b['address']) : null,
             !empty($b['country_id']) ? intval($b['country_id']) : null,
             !empty($b['state_id']) ? intval($b['state_id']) : null,
             !empty($b['city_id']) ? intval($b['city_id']) : null,
-            $b['pincode'] ?? null,
-            $b['status'] ?? 'active'
+            !empty($b['pincode']) ? trim((string)$b['pincode']) : null,
+            in_array($b['status'] ?? 'active', ['active', 'inactive'], true) ? $b['status'] : 'active'
         ]);
-        Response::success("Customer created", ["id" => $this->db->lastInsertId()], 201);
+        $newId = intval($this->db->lastInsertId());
+
+        $cStmt = $this->db->prepare("
+            SELECT c.*, ci.name as city_name, st.name as state_name, co.name as country_name
+            FROM customers c
+            LEFT JOIN cities ci ON c.city_id = ci.id
+            LEFT JOIN states st ON c.state_id = st.id
+            LEFT JOIN countries co ON c.country_id = co.id
+            WHERE c.id = ?
+        ");
+        $cStmt->execute([$newId]);
+        $created = $cStmt->fetch();
+
+        Audit::log($this->db, 'masters', 'create', 'Customer', (string)$newId, "Created customer account: {$companyName} ({$contactPerson})");
+        Response::success("Customer created", ["id" => $newId, "customer" => $created], 201);
     }
 
     public function updateCustomer($id) {
         $b = Response::getBody();
+        $id = intval($id);
+        $companyName = trim((string)($b['company_name'] ?? ''));
+        $contactPerson = trim((string)($b['contact_person'] ?? ''));
+        $email = trim((string)($b['email'] ?? ''));
+        $phone = trim((string)($b['phone'] ?? ''));
+
+        if ($companyName === '' || $contactPerson === '' || $email === '' || $phone === '') {
+            Response::error("Company name, contact person, email and phone are required");
+        }
+
         $stmt = $this->db->prepare("
             UPDATE customers 
             SET company_name = ?, contact_person = ?, email = ?, phone = ?, gst_number = ?, address = ?, 
@@ -248,25 +278,44 @@ class MastersController {
             WHERE id = ?
         ");
         $stmt->execute([
-            $b['company_name'],
-            $b['contact_person'],
-            $b['email'],
-            $b['phone'],
-            $b['gst_number'] ?? null,
-            $b['address'] ?? null,
+            $companyName,
+            $contactPerson,
+            $email,
+            $phone,
+            !empty($b['gst_number']) ? strtoupper(trim((string)$b['gst_number'])) : null,
+            !empty($b['address']) ? trim((string)$b['address']) : null,
             !empty($b['country_id']) ? intval($b['country_id']) : null,
             !empty($b['state_id']) ? intval($b['state_id']) : null,
             !empty($b['city_id']) ? intval($b['city_id']) : null,
-            $b['pincode'] ?? null,
-            $b['status'] ?? 'active',
+            !empty($b['pincode']) ? trim((string)$b['pincode']) : null,
+            in_array($b['status'] ?? 'active', ['active', 'inactive'], true) ? $b['status'] : 'active',
             $id
         ]);
+
+        Audit::log($this->db, 'masters', 'update', 'Customer', (string)$id, "Updated customer account: {$companyName}");
         Response::success("Customer updated");
     }
 
     public function deleteCustomer($id) {
+        $id = intval($id);
+        $depChecks = [
+            'leads' => "SELECT COUNT(*) FROM leads WHERE customer_id = ?",
+            'quotations' => "SELECT COUNT(*) FROM quotations WHERE customer_id = ?",
+            'purchase orders' => "SELECT COUNT(*) FROM purchase_orders WHERE customer_id = ?",
+            'payments' => "SELECT COUNT(*) FROM payments WHERE customer_id = ?",
+            'complaint tickets' => "SELECT COUNT(*) FROM complaint_tickets WHERE customer_id = ?"
+        ];
+        foreach ($depChecks as $label => $sql) {
+            $chk = $this->db->prepare($sql);
+            $chk->execute([$id]);
+            if (intval($chk->fetchColumn()) > 0) {
+                Response::error("Cannot delete customer: linked {$label} exist. Mark status as inactive instead.");
+            }
+        }
+
         $stmt = $this->db->prepare("DELETE FROM customers WHERE id = ?");
         $stmt->execute([$id]);
+        Audit::log($this->db, 'masters', 'delete', 'Customer', (string)$id, "Deleted customer ID {$id}");
         Response::success("Customer deleted");
     }
 

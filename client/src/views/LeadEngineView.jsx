@@ -10,9 +10,11 @@ import {
   CheckCircle2,
   UserPlus,
   Download,
-  Sparkles
+  Sparkles,
+  Plus
 } from 'lucide-react';
 import { MediaUploader } from '../components/MediaUploader';
+import CustomerFormModal from '../components/CustomerFormModal';
 
 const SYSTEM_FIELDS = [
   { key: 'lead_number', label: 'lead_number (Auto if blank)', aliases: ['lead_number', 'lead #', 'lead_no', 'id'] },
@@ -73,6 +75,7 @@ export default function LeadEngineView({ currentUser, onBack, onSaved }) {
   });
   const [mediaFiles, setMediaFiles] = useState([]);
   const [savingManual, setSavingManual] = useState(false);
+  const [showNewCustomerModal, setShowNewCustomerModal] = useState(false);
 
   useEffect(() => {
     Promise.all([api.getCustomers(), api.getUsers()])
@@ -481,7 +484,16 @@ export default function LeadEngineView({ currentUser, onBack, onSaved }) {
         <form onSubmit={handleManualSubmit} className="bg-white p-4 rounded-lg border border-slate-200/90 shadow-xs space-y-3 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Customer *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block font-medium text-slate-700">Customer *</label>
+                <button
+                  type="button"
+                  onClick={() => setShowNewCustomerModal(true)}
+                  className="text-[11px] font-semibold text-sky-700 hover:underline inline-flex items-center gap-0.5"
+                >
+                  <Plus className="h-3 w-3" /> New Customer
+                </button>
+              </div>
               <select
                 required
                 value={manualForm.customer_id}
@@ -606,6 +618,17 @@ export default function LeadEngineView({ currentUser, onBack, onSaved }) {
           </div>
         </form>
       )}
+
+      <CustomerFormModal
+        open={showNewCustomerModal}
+        onClose={() => setShowNewCustomerModal(false)}
+        onSaved={(created) => {
+          if (created?.id) {
+            setCustomers((prev) => [...prev, created]);
+            setManualForm((prev) => ({ ...prev, customer_id: String(created.id) }));
+          }
+        }}
+      />
     </div>
   );
 }

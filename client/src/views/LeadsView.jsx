@@ -18,6 +18,7 @@ import { hasPermission } from '../utils/rbac';
 import Pagination, { usePagination } from '../components/Pagination';
 import { exportToCsv } from '../utils/exportCsv';
 import LinkedPOBadges from '../components/LinkedPOBadges';
+import CustomerFormModal from '../components/CustomerFormModal';
 
 export default function LeadsView({
   currentUser,
@@ -35,6 +36,7 @@ export default function LeadsView({
 
   // Modals
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showNewCustomerModal, setShowNewCustomerModal] = useState(false);
   const [showActionModal, setShowActionModal] = useState(null); // { type: 'approve'|'reject', lead: item }
   const [actionRemarks, setActionRemarks] = useState('');
   const [actionSubmitting, setActionSubmitting] = useState(false);
@@ -418,7 +420,16 @@ export default function LeadsView({
 
             <form onSubmit={handleCreateSubmit} className="space-y-3 text-xs">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Customer *</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-medium text-slate-700">Customer *</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewCustomerModal(true)}
+                    className="text-[11px] font-semibold text-sky-700 hover:underline inline-flex items-center gap-0.5"
+                  >
+                    <Plus className="h-3 w-3" /> New Customer
+                  </button>
+                </div>
                 <select
                   required
                   value={newLead.customer_id}
@@ -551,6 +562,17 @@ export default function LeadsView({
           </div>
         </div>
       )}
+
+      <CustomerFormModal
+        open={showNewCustomerModal}
+        onClose={() => setShowNewCustomerModal(false)}
+        onSaved={(created) => {
+          if (created?.id) {
+            setCustomers((prev) => [...prev, created]);
+            setNewLead((prev) => ({ ...prev, customer_id: String(created.id) }));
+          }
+        }}
+      />
 
     </div>
   );
